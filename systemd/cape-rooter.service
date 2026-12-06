@@ -5,9 +5,10 @@ Wants=network-online.target
 After=syslog.target network.target
 
 [Service]
+SyslogIdentifier=cape-rooter
 WorkingDirectory=/opt/CAPEv2/utils/
-ExecStartPre=/etc/poetry/bin/poetry config cache-dir /opt/CAPEv2/.cache/pypoetry
-ExecStart=/etc/poetry/bin/poetry run python rooter.py -g cape
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/local/bin/uv run --no-sync python rooter.py -g cape
 User=root
 Group=root
 Restart=always

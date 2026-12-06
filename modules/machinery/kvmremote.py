@@ -26,9 +26,10 @@ class KVMRemote(LibVirtMachinery):
         except AttributeError:
             raise CuckooMachineError("KVMRemote: DSN or Interface missing in global config section")
 
-        for machine in self.machines():
-            machine.dsn = self.dsn
-            machine.interface = self.interface
+        with self.db.session.begin():
+            for machine in self.machines():
+                machine.dsn = self.dsn
+                machine.interface = self.interface
 
         super(KVMRemote, self)._initialize_check()
 
@@ -52,3 +53,6 @@ class KVMRemote(LibVirtMachinery):
                 self.db.set_machine_interface(label, iface)
             else:
                 log.warning("Can't get iface for %s", label)
+
+    def store_vnc_port(self, label: str, task_id: int):
+        self._store_vnc_details(label, task_id)

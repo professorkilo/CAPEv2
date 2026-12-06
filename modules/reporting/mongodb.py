@@ -3,6 +3,7 @@
 # See the file 'docs/LICENSE' for copying permission.
 
 import gc
+import hashlib
 import logging
 from contextlib import suppress
 from lib.cuckoo.common.iocs import dump_iocs
@@ -12,9 +13,18 @@ from modules.reporting.report_doc import ensure_valid_utf8, get_json_document, i
 from lib.cuckoo.common.config import Config
 
 try:
-    from pymongo.errors import InvalidDocument, OperationFailure
+    from bson import BSON, json_util
+    from bson.binary import Binary
+    from pymongo.errors import DocumentTooLarge, InvalidDocument, OperationFailure
 
-    from dev_utils.mongodb import mongo_collection_names, mongo_create_index, mongo_delete_data, mongo_delete_many, mongo_find_one, mongo_insert_one, mongo_update_one
+    from dev_utils.mongodb import (  # noqa: F401
+        mongo_collection_names,
+        mongo_delete_data,
+        mongo_delete_many,
+        mongo_find_one,
+        mongo_insert_one,
+        mongo_update_one,
+    )
 
     HAVE_MONGO = True
 except ImportError:
@@ -22,378 +32,116 @@ except ImportError:
 
 MONGOSIZELIMIT = 0x1000000
 MEGABYTE = 0x100000
+ANALYSIS_CHUNKS_COLL = "analysis_chunks"
+DEFAULT_TARGET_DOC_SIZE = 14 * MEGABYTE
+DEFAULT_MIN_SECTION_SIZE = 1 * MEGABYTE
+DEFAULT_CHUNKABLE_NON_QUERY_FIELDS = (
+    "strings",
+    "behavior.processtree",
+    "behavior.processes",
+    "behavior.summary",
+    "procdump",
+    "static",
+    "dropped",
+    "suricata",
+    "signatures",
+    "network",
+    "target",
+    "CAPE",
+    "statistics",
+    "memory",
+    "js_log",
+)
 
 log = logging.getLogger(__name__)
 reporting_conf = Config("reporting")
 
+CHUNKABLE_NON_QUERY_FIELDS = DEFAULT_CHUNKABLE_NON_QUERY_FIELDS
+if hasattr(reporting_conf, "mongodb") and hasattr(reporting_conf.mongodb, "chunkable_non_query_fields"):
+    cfg_val = reporting_conf.mongodb.chunkable_non_query_fields
+    if isinstance(cfg_val, str) and cfg_val.strip():
+        CHUNKABLE_NON_QUERY_FIELDS = tuple(f.strip() for f in cfg_val.split(",") if f.strip())
 
-def stamp_tenant_info(info: dict, task) -> None:
-    """Write tenant_id/user_id/visibility into the report's info subdict so mongo
-    aggregations can be scoped. An unresolved task (deleted/orphan, transient DB
-    error, or a distributed main_task_id lookup miss) fails CLOSED to private with
-    no owner/tenant, so the doc matches no cross-tenant scope (public/tenant/mine)
-    and stays invisible to everyone but break-glass — never world-visible."""
-    if task is None:
-        info["tenant_id"] = None
-        info["user_id"] = None
-        info["visibility"] = "private"
-        return
-    info["tenant_id"] = getattr(task, "tenant_id", None)
-    info["user_id"] = getattr(task, "user_id", None)
-    # Fail closed on a null/blank visibility too (shouldn't happen — the column
-    # has a private server_default — but never default a real task to public).
-    info["visibility"] = getattr(task, "visibility", "private") or "private"
-
-
-def _task_tenant_ctx(task_id):
-    """Load a task's tenant context on an INDEPENDENT session (its own pooled
-    connection), so this never touches the processor's shared scoped session.
-    Using Database().session here left an implicit transaction open and broke
-    processing with 'A transaction is already begun on this Session'. Returns a
-    detached holder with tenant_id/user_id/visibility, or None if not found."""
-    from sqlalchemy.orm import Session
-
-    from lib.cuckoo.core.database import Database
-    from lib.cuckoo.core.data.task import Task
-
-    with Session(Database().engine) as s:
-        t = s.get(Task, task_id)
-        if t is None:
-            return None
-        return type("_TaskCtx", (), {
-            "tenant_id": t.tenant_id, "user_id": t.user_id, "visibility": t.visibility,
-        })()
-
-
-_CENTRAL_ENGINE = None
-_CENTRAL_ENGINE_URL = None
-_CENTRAL_LOCK_WARNED = False
-
-
-def _central_engine():
-    """Lazily build + cache a read-only SQLAlchemy engine to the CENTRAL control-plane
-    RDS ([central_mode] central_database_url). Returns None when unset (worker can't
-    resolve central tenancy -> stamp fail-closed). Rebuilds if the config URL changes."""
-    global _CENTRAL_ENGINE, _CENTRAL_ENGINE_URL
-    from lib.cuckoo.common.central_mode import central_mode_config
-
-    url = central_mode_config().central_database_url
-    if not url:
-        return None
-    if _CENTRAL_ENGINE is not None and url == _CENTRAL_ENGINE_URL:
-        return _CENTRAL_ENGINE
-    from sqlalchemy import create_engine
-    from sqlalchemy.pool import NullPool
-
-    # NullPool (like Database.lock_engine): the reconcile holds an advisory-lock
-    # connection across the read while opening a SECOND connection for that read, so a
-    # bounded shared pool would deadlock/exhaust under concurrent reconciles (fail
-    # closed = doc invisible). Bounded connect too: this runs in run()'s finally under
-    # the lock; a black-holed central RDS would otherwise stall reporting ~2 min on TCP
-    # SYN retries -> fail closed in seconds via the caller's except path instead.
-    _CENTRAL_ENGINE = create_engine(url, poolclass=NullPool, connect_args={"connect_timeout": 5})
-    _CENTRAL_ENGINE_URL = url
-    return _CENTRAL_ENGINE
+# analysis fields read by perform_search (search_term_map), the statistics aggregations and hunt (hunt.json).
+# A chunked section keeps a copy of the ones under it, so those queries still match the task.
+# tests/test_mongodb_chunking.py checks this list against search_term_map and hunt.json.
+CHUNK_SEARCH_PATHS = (
+    "CAPE.configs", "CAPE.payloads.cape_type", "CAPE.payloads.die", "CAPE.payloads.extracted_files.cape_type",
+    "CAPE.payloads.extracted_files.die", "CAPE.payloads.extracted_files.magika.label",
+    "CAPE.payloads.extracted_files.trid", "CAPE.payloads.magika.label", "CAPE.payloads.selfextract",
+    "CAPE.payloads.trid", "behavior.processes.process_id", "behavior.summary.executed_commands",
+    "behavior.summary.files", "behavior.summary.keys",
+    "behavior.summary.mutexes", "behavior.summary.resolved_apis", "custom_statistics.extracted",
+    "custom_statistics.name", "custom_statistics.time", "detections.family", "dropped.cape_type", "dropped.die",
+    "dropped.extracted_files.cape_type", "dropped.extracted_files.die", "dropped.extracted_files.magika.label",
+    "dropped.extracted_files.trid", "dropped.magika.label", "dropped.selfextract", "dropped.sha256", "dropped.trid",
+    "extracted.sha256", "network.domains.domain", "network.hosts.asn", "network.hosts.asn_name", "network.hosts.ip",
+    "network.http.uri", "network.pcap_sha256", "network.smtp_ex.dport", "network.smtp_ex.sport", "network.tcp.dport",
+    "network.tcp.sport",
+    "network.udp.dport", "network.udp.sport", "procdump.cape_type", "procdump.cape_yara.name", "procdump.die",
+    "procdump.extracted_files.cape_type", "procdump.extracted_files.die", "procdump.extracted_files.magika.label",
+    "procdump.extracted_files.trid", "procdump.magika.label", "procdump.selfextract", "procdump.sha256",
+    "procdump.trid", "procdump.yara.name", "procmemory.cape_type", "procmemory.cape_yara.name", "procmemory.die",
+    "procmemory.extracted_files.cape_type", "procmemory.extracted_files.die", "procmemory.extracted_files.magika.label",
+    "procmemory.extracted_files.trid", "procmemory.magika.label", "procmemory.trid", "procmemory.yara.name",
+    "signatures.description", "signatures.name", "static.pe.imphash", "statistics.processing.extracted",
+    "statistics.processing.name", "statistics.processing.time", "statistics.reporting.extracted",
+    "statistics.reporting.name", "statistics.reporting.time", "statistics.signatures.extracted",
+    "statistics.signatures.name", "statistics.signatures.time", "suricata.alerts.sid", "suricata.alerts.signature",
+    "suricata.http.hostname", "suricata.http.referrer", "suricata.http.ua", "suricata.http.uri",
+    "suricata.tls.fingerprint", "suricata.tls.issuer", "suricata.tls.ja3.hash", "suricata.tls.ja3.string",
+    "suricata.tls.subject", "target.file.cape_type", "target.file.die", "target.file.extracted_files.cape_type",
+    "target.file.extracted_files.die", "target.file.extracted_files.magika.label", "target.file.extracted_files.trid",
+    "target.file.file_ref", "target.file.magika.label", "target.file.name", "target.file.selfextract",
+    "target.file.trid", "target.file.type", "target.url", "ttps.ttp", "virustotal.results.sig",
+)
+# Cap on that copy per section (reporting.conf chunk_search_copy_max_bytes); fields that would push it past this
+# are left out (and not searchable while chunked).
+SEARCH_COPY_MAX_BYTES = int(reporting_conf.mongodb.get("chunk_search_copy_max_bytes", 1 * MEGABYTE))
 
 
-def _warn_central_lock_once(reason):
-    global _CENTRAL_LOCK_WARNED
-    if not _CENTRAL_LOCK_WARNED:
-        _CENTRAL_LOCK_WARNED = True
-        log.warning(
-            "central-mode report-visibility reconcile cannot take a validated writer-primary lock (%s): "
-            "central (ui-*) analyses will NOT be visibility-upgraded and stay fail-closed private until "
-            "central_database_url points at the WRITER/PRIMARY endpoint.", reason,
-        )
+def _project_path(node, parts):
+    """Copy of node keeping only the dotted path parts; lists keep their length so copies can be merged."""
+    if not parts:
+        return node
+    if isinstance(node, list):
+        return [_project_path(item, parts) for item in node]
+    if isinstance(node, dict) and parts[0] in node:
+        return {parts[0]: _project_path(node[parts[0]], parts[1:])}
+    return {}
 
 
-def _central_lock_engine():
-    """The central engine to take the reconcile's advisory lock on — but ONLY if it is a
-    validated WRITER PRIMARY. pg_advisory_lock on a hot standby acquires locally and
-    excludes nothing on the primary (where set_task_visibility locks), so it would look
-    serialized while the TOCTOU quietly reopens.
-
-    Probe pg_is_in_recovery() FRESH on every call — NO cache: a transient probe failure
-    must re-probe on the next reconcile (not disable serialization for the process
-    lifetime), and an in-place RDS failover (same URL, endpoint now a standby) must be
-    detected (not keep locking a demoted server). NullPool means the extra round-trip has
-    no warm-pool cost. Returns None on unset URL / standby / probe failure — the caller
-    must then NOT upgrade the doc (leave the fail-closed private stamp), and we warn once."""
-    eng = _central_engine()
-    if eng is None:
-        _warn_central_lock_once("central_database_url is unset")
-        return None
-    try:
-        from sqlalchemy import text
-
-        with eng.connect() as c:
-            in_recovery = bool(c.execute(text("SELECT pg_is_in_recovery()")).scalar())
-    except Exception as _e:
-        _warn_central_lock_once(f"writer-primary probe failed ({_e})")
-        return None
-    if in_recovery:
-        _warn_central_lock_once("central_database_url is a read replica/standby")
-        return None
-    return eng
+def _merge_projections(a, b):
+    if isinstance(a, dict) and isinstance(b, dict):
+        merged = dict(a)
+        for key, value in b.items():
+            merged[key] = _merge_projections(merged[key], value) if key in merged else value
+        return merged
+    if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+        return [_merge_projections(x, y) for x, y in zip(a, b)]
+    return b
 
 
-def _task_tenant_ctx_central(central_task_id, conn=None):
-    """Resolve a CENTRAL task's authoritative tenancy from the central control-plane
-    RDS. In central mode the worker's LOCAL task DB is a different (per-worker) id
-    space and centralstore rewrote info.id to the CENTRAL id, so the stamp MUST be
-    resolved here, not against Database() (the worker-local DB). Returns a detached
-    holder with tenant_id/user_id/visibility, or None (fail-closed) when the central
-    DB URL is unset or the task isn't found.
-
-    When ``conn`` is given (the pinned advisory-lock connection), read on THAT
-    connection so the writer-primary verdict, the lock, and this read all share one
-    backend and cannot disagree under an in-place failover / multi-host URL; otherwise
-    open a fresh central connection."""
-    from sqlalchemy.orm import Session
-
-    from lib.cuckoo.core.data.task import Task
-
-    if conn is not None:
-        session_ctx = Session(bind=conn)
-    else:
-        eng = _central_engine()
-        if eng is None:
-            return None
-        session_ctx = Session(eng)
-    with session_ctx as s:
-        t = s.get(Task, int(central_task_id))
-        if t is None:
-            return None
-        return type("_TaskCtx", (), {
-            "tenant_id": t.tenant_id, "user_id": t.user_id, "visibility": t.visibility,
-        })()
-
-
-def _connection_in_recovery(conn) -> bool:
-    """True if ``conn`` — the pinned advisory-lock connection — talks to a server in
-    recovery (a hot standby), so the reconcile must NOT upgrade (a lagging standby row
-    would re-widen the committed private doc). None-safe: returns False when there is no
-    lock connection (non-Postgres / sqlite path), where recovery status is irrelevant. A
-    probe error is treated as unsafe (returns True, fail closed) — we cannot confirm the
-    lock landed on the primary, so leave the doc fail-closed private."""
-    if conn is None:
-        return False
-    from sqlalchemy import text
-
-    try:
-        return bool(conn.execute(text("SELECT pg_is_in_recovery()")).scalar())
-    except Exception as _e:
-        _warn_central_lock_once(f"in-lock writer-primary re-check failed ({_e})")
-        return True
-
-
-def _warn_central_reconcile_skipped(task_id, reason) -> None:
-    """Per-task diagnostic when the central reconcile skips the visibility upgrade (leaving
-    the doc fail-closed private). The mongo-write-failure path logs the same way for the
-    same 'sole corrector no-op'd' situation; operators enumerate stranded central tasks from
-    these lines instead of scanning mongo for info.tenant_id:null."""
-    log.warning(
-        "visibility reconcile SKIPPED for central task %s (%s); doc stays fail-closed "
-        "private until reprocess", task_id, reason,
-    )
-
-
-def _is_central_rewritten_id(job_id) -> bool:
-    """centralstore rewrites info.id to the CENTRAL task id ONLY for broker jobs whose
-    job_id matches 'ui-<N>' (centralstore.py). Direct submissions (job_id 'local-<id>')
-    and bare-token jobs keep the WORKER-LOCAL info.id — a DIFFERENT id space. This is the
-    discriminator: only a rewritten (ui-*) id may be resolved against the central RDS;
-    everything else resolves against the worker-local DB (or fails closed)."""
-    import re
-
-    return bool(job_id) and re.match(r"^ui-(\d+)$", str(job_id)) is not None
-
-
-def _reject_unbridged_under_mt(job_id) -> bool:
-    """True iff this analysis must NOT be persisted: under central+MT (central_bridge_required) every doc MUST
-    carry a globally-unique 'ui-<central_id>' job_id (the tenant-scoped own-doc filters key ONLY on it). A
-    non-bridged doc ('local-<id>' / bare-token / no job_id) has no tenancy by construction. Isolated from
-    MongoDB.run for testability. Best-effort: if central_bridge_required can't be resolved (import/config
-    issue) do NOT block -- central_bridge_required is itself fail-closed, and blocking every insert on an
-    import glitch would break single-node too."""
-    try:
-        from lib.cuckoo.common.central_mode import central_bridge_required
-
-        return central_bridge_required() and not _is_central_rewritten_id(job_id)
-    except Exception:
-        return False
-
-
-def _reconcile_write_filter(central_id, job_id, ids, tenant_id=None):
-    """Mongo filter for the reconcile tenancy stamp. A CENTRAL bridged doc is keyed by its
-    globally-unique info.job_id -- a colliding worker-local doc sharing an info.id, reconciled under a
-    DIFFERENT (worker) lock domain, must not be relabeled with this task's tenancy (audit HIGH, write
-    side). Single-node / non-bridged: the local DB is authoritative, so key on the info.id $in set.
-
-    Defence-in-depth: BOTH arms also require the target doc to be UNSTAMPED (info.tenant_id null = the
-    fail-closed insert this reconcile exists to repair) OR already this tenant's -- so the reconcile can
-    never RE-OWN a doc already stamped for another tenant (companion to the set_task_visibility forgery
-    fix). This matters on the fallback (non-ui) arm too: a central DIRECT submission (job_id 'local-<id>')
-    keys on info.id against the SHARED central collection, where a bridged doc may have been re-keyed to a
-    colliding central id -- without the guard the $set could relabel that other tenant's doc. This function
-    is only reached with MT enabled (reconcile early-returns otherwise), and a single-node/unstamped doc
-    has tenant_id null, so the guard is a no-op there (null == null/missing)."""
-    _own = {"$or": [{"info.tenant_id": None}, {"info.tenant_id": tenant_id}]}
-    if central_id and job_id:
-        return {"$and": [{"info.job_id": job_id}, _own]}
-    return {"$and": [{"info.id": {"$in": ids}}, _own]}
-
-
-def _stamp_report_for_task(report_info: dict, main_task_id, local_task_id, central_conn=None) -> None:
-    """Stamp tenant context onto a report's info subdict (called only when MT is on).
-
-    On the legacy distributed worker path (``main_task_id`` set — only utils/dist.py
-    sets it, never the broker/central path) the worker-local task does NOT carry the
-    submitter's tenancy, so fail CLOSED to private/invisible rather than leak.
-
-    In CENTRAL mode, info.id is rewritten to the CENTRAL task id ONLY for broker ui-*
-    jobs; for those, resolve the submitter's tenancy from the central RDS. For a central
-    DIRECT submission (job_id not ui-*), info.id is still the WORKER-LOCAL id, so resolve
-    it against the worker-local DB — resolving it against the central RDS would hit a
-    COLLIDING central-id-space row (cross-tenant leak). Single-node also uses the local
-    DB. Any lookup error fails closed to private."""
-    if main_task_id:
-        stamp_tenant_info(report_info, None)
-        return
-    try:
-        from lib.cuckoo.common.central_mode import central_mode_config
-
-        if central_mode_config().enabled and _is_central_rewritten_id(report_info.get("job_id")):
-            # info.id was rewritten to the CENTRAL id (ui-<N>): resolve from the central
-            # RDS (fail-closed if the URL is unset or the task is missing). NOT the
-            # worker-local DB (wrong id space) and NOT the user-influenceable custom
-            # envelope (spoofable).
-            stamp_tenant_info(report_info, _task_tenant_ctx_central(local_task_id, conn=central_conn))
-            return
-        # Single-node OR central direct-submit: info.id is a WORKER-LOCAL id -> local DB.
-        stamp_tenant_info(report_info, _task_tenant_ctx(local_task_id))
-    except Exception as _db_err:
-        log.warning("Failed to look up task for tenant stamping (task %s): %s", local_task_id, _db_err)
-        stamp_tenant_info(report_info, None)
-
-
-_warned_no_lock_engine = False
-
-
-def _warn_no_lock_engine_once():
-    global _warned_no_lock_engine
-    if not _warned_no_lock_engine:
-        _warned_no_lock_engine = True
-        log.warning(
-            "multitenancy enabled but no Postgres advisory-lock engine (non-postgres backend): the "
-            "report-visibility reconcile runs UNSERIALIZED against visibility toggles; the fail-closed "
-            "insert keeps this window safe (doc is private until upgraded) but a narrow re-widen remains."
-        )
-
-
-def _reconcile_report_visibility(main_task_id, local_task_id, ids_to_delete, job_id=None) -> None:
-    """Raise the just-written mongo analysis doc's tenancy to the AUTHORITATIVE SQL value
-    under the per-task advisory lock set_task_visibility holds, closing the stamp-vs-toggle
-    TOCTOU. run() inserts the doc FAIL-CLOSED (private), so it is never permissive before
-    this upgrade; if the upgrade can't complete the doc stays private (safe), never
-    stale-permissive.
-
-    The lock must be on the SAME Postgres as the authoritative toggle: for a rewritten
-    central id (ui-*) that is the CENTRAL RDS (set_task_visibility runs on the central
-    node), so lock the central engine there; otherwise the worker-local engine. A
-    worker-local lock would NOT mutually exclude a central-node toggle (locks on different
-    servers don't serialize).
-
-    No-op when MT is disabled, on the legacy distributed path (main_task_id set — that doc
-    stays fail-closed private, and its lock/id domain differs from the central toggle's, so
-    serializing here is neither possible nor needed), or when mongo is unavailable. NEVER
-    raises: it runs from run()'s finally, where an escape would flip a fully-stored report
-    to failed_reporting or mask the storage block's own exception."""
-    try:
-        from lib.cuckoo.common.tenancy import multitenancy_config
-
-        if main_task_id or not multitenancy_config().enabled or mongo_update_one is None:
-            return
-        from lib.cuckoo.core.database import Database
-        from lib.cuckoo.core.data.tasking import task_visibility_lock
-
-        # Serialize with the AUTHORITATIVE toggle. In central mode a rewritten (ui-*) id's
-        # toggle runs on the central node against the central RDS, so lock the central
-        # engine (same DB + key); else the worker-local engine.
-        _central_id = False
-        try:
-            from lib.cuckoo.common.central_mode import central_mode_config
-
-            _central_id = central_mode_config().enabled and _is_central_rewritten_id(job_id)
-        except Exception:
-            _central_id = False
-        if _central_id:
-            # The central upgrade REQUIRES a validated writer-primary lock. Without it
-            # (unset URL / standby / probe failure) reading tenancy from a lagging standby
-            # and $set-ing it verbatim could re-widen the doc (a stale 'public' over a
-            # committed private). So skip the upgrade entirely and leave run()'s fail-closed
-            # private stamp — genuinely fail-closed (invisible-until-fixed), matching every
-            # other central failure mode. _central_lock_engine() already warned once; add a
-            # per-task line so operators can enumerate the stranded docs from logs.
-            lock_engine = _central_lock_engine()
-            if lock_engine is None:
-                _warn_central_reconcile_skipped(local_task_id, "no validated writer-primary lock")
-                return
-        else:
-            # Single-node: the local DB is authoritative; a missing lock_engine (sqlite,
-            # single-writer) is safe to proceed unserialized.
-            lock_engine = getattr(Database(), "lock_engine", None)
-            if lock_engine is None:
-                _warn_no_lock_engine_once()
-        # Seed job_id so _stamp_report_for_task can tell a rewritten central id (ui-*,
-        # resolve from the central RDS) from a worker-local id (resolve locally) — it is
-        # otherwise blind to the id space here.
-        info = {"job_id": job_id}
-        with task_visibility_lock(lock_engine, local_task_id) as lock_conn:
-            if _central_id:
-                # Bind the writer-primary verdict AND the tenancy re-read to the SAME
-                # connection that holds the advisory lock. _central_lock_engine()'s probe
-                # ran on a throwaway NullPool connection; an in-place failover landing
-                # between that probe and the lock — or a multi-host central_database_url
-                # (NullPool re-resolves on every connect) — could acquire the lock on a
-                # demoted standby whose replication-lag-stale row would re-widen the
-                # committed private doc. Re-validate + read on the pinned connection so
-                # probe, lock, and read cannot disagree.
-                if _connection_in_recovery(lock_conn):
-                    _warn_central_reconcile_skipped(
-                        local_task_id, "lock connection is a standby / in-lock primary re-check failed")
-                    return
-                _stamp_report_for_task(info, None, local_task_id, central_conn=lock_conn)
-            else:
-                # Re-read the current SQL tenancy under the lock (authoritative; a toggle
-                # can't commit + sync mongo while we hold it).
-                _stamp_report_for_task(info, None, local_task_id)
-            try:
-                ids = [int(x) for x in ids_to_delete]
-            except (TypeError, ValueError):
-                ids = [local_task_id]
-            res = mongo_update_one(
-                "analysis",
-                _reconcile_write_filter(_central_id, job_id, ids, info.get("tenant_id")),
-                {"$set": {
-                    "info.tenant_id": info.get("tenant_id"),
-                    "info.user_id": info.get("user_id"),
-                    "info.visibility": info.get("visibility", "private"),
-                }},
-            )
-            # graceful_auto_reconnect returns None after exhausting AutoReconnect retries
-            # (no raise): the upgrade silently no-op'd. The doc is still fail-closed
-            # private (safe), but surface it loudly — this is the sole corrector.
-            if res is None:
-                log.error(
-                    "visibility reconcile mongo write FAILED for task %s (mongo unreachable, "
-                    "graceful_auto_reconnect exhausted); doc stays fail-closed private until reprocess",
-                    local_task_id,
-                )
-    except Exception:
-        # Contain: the fail-closed insert means a failed upgrade is safe (doc stays
-        # private). Never propagate out of run()'s finally.
-        log.exception("visibility reconcile failed for task %s (doc remains fail-closed private)", local_task_id)
+def with_search_copy(dotted_path, value, pointer):
+    """What to store at dotted_path once value is chunked: the pointer, plus a copy of the CHUNK_SEARCH_PATHS
+    fields under it. A list section becomes [{pointer, copy of item 0}, copy of item 1, ...] so $unwind still works.
+    """
+    prefix = f"{dotted_path}."
+    copy = None
+    for path in CHUNK_SEARCH_PATHS:
+        if not path.startswith(prefix):
+            continue
+        projected = _project_path(value, path[len(prefix):].split("."))
+        merged = projected if copy is None else _merge_projections(copy, projected)
+        if len(BSON.encode({"v": merged})) > SEARCH_COPY_MAX_BYTES:
+            log.warning("Chunked section '%s': '%s' is too large to keep searchable", dotted_path, path)
+            continue
+        copy = merged
+    if isinstance(copy, dict) and copy:
+        return {**copy, **pointer}
+    if isinstance(copy, list) and copy and isinstance(copy[0], dict):
+        return [{**copy[0], **pointer}, *copy[1:]]
+    return pointer
 
 
 class MongoDB(Report):
@@ -403,6 +151,179 @@ class MongoDB(Report):
 
     # Mongo schema version, used for data migration.
     SCHEMA_VERSION = "1"
+    _schema_checked = False
+
+    @classmethod
+    def _ensure_schema(cls):
+        if cls._schema_checked:
+            return
+        schema_doc = mongo_find_one("cuckoo_schema", {}, {"version": 1})
+        if schema_doc is not None:
+            if schema_doc.get("version") != cls.SCHEMA_VERSION:
+                raise CuckooReportError("Mongo schema version not expected, check data migration tool")
+        elif mongo_insert_one("cuckoo_schema", {"version": cls.SCHEMA_VERSION}) is None:
+            return
+        cls._schema_checked = True
+
+    @staticmethod
+    def _bson_size(doc):
+        return len(BSON.encode(doc))
+
+    @staticmethod
+    def _is_doc_too_large(exc):
+        # pymongo rejects oversized documents client-side before the server sees them
+        if isinstance(exc, DocumentTooLarge):
+            return True
+        if isinstance(exc, OperationFailure) and getattr(exc, "code", None) in (10334, 15):
+            return True
+        msg = str(exc)
+        return "BSONObjectTooLarge" in msg or "BSONObj size" in msg
+
+    @staticmethod
+    def _get_path(doc, dotted):
+        cur = doc
+        for part in dotted.split("."):
+            if not isinstance(cur, dict) or part not in cur:
+                return None
+            cur = cur[part]
+        return cur
+
+    @staticmethod
+    def _set_path(doc, dotted, value):
+        parts = dotted.split(".")
+        cur = doc
+        for part in parts[:-1]:
+            cur = cur[part]
+        cur[parts[-1]] = value
+
+    def _delete_chunk_part_ids(self, part_ids):
+        if part_ids:
+            mongo_delete_many(ANALYSIS_CHUNKS_COLL, {"_id": {"$in": list(part_ids)}})
+
+    def _cleanup_chunk_orphans(self, task_id, dotted_path, keep_part_ids=None):
+        query = {"task_id": int(task_id), "path": dotted_path}
+        if keep_part_ids:
+            query["_id"] = {"$nin": list(keep_part_ids)}
+        mongo_delete_many(ANALYSIS_CHUNKS_COLL, query)
+
+    def _build_chunk_pointer(self, task_id, dotted_path, value):
+        raw = json_util.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        digest = hashlib.sha256(raw).hexdigest()
+        raw_chunk_size = int(self.options.get("analysis_chunks_bytes", 2 * MEGABYTE))
+        chunk_size = max(1, min(raw_chunk_size, 15 * MEGABYTE))
+        chunk_ids = []
+        total = max(1, (len(raw) + chunk_size - 1) // chunk_size)
+        try:
+            for seq in range(total):
+                part = raw[seq * chunk_size : (seq + 1) * chunk_size]
+                doc = {
+                    "task_id": int(task_id),
+                    "path": dotted_path,
+                    "seq": seq,
+                    "total": total,
+                    "codec": "json-v1",
+                    "sha256": digest,
+                    "data": Binary(part),
+                }
+                chunk_ids.append(mongo_insert_one(ANALYSIS_CHUNKS_COLL, doc).inserted_id)
+        except Exception:
+            self._delete_chunk_part_ids(chunk_ids)
+            raise
+        return {
+            "__chunked__": True,
+            "collection": ANALYSIS_CHUNKS_COLL,
+            "codec": "json-v1",
+            "parts": chunk_ids,
+            "path": dotted_path,
+            "sha256": digest,
+            "orig_bytes": len(raw),
+            "stored_bytes": len(raw),
+        }
+
+    def _store_chunked_section(self, report, task_id, dotted_path, value):
+        pointer = self._build_chunk_pointer(task_id=task_id, dotted_path=dotted_path, value=value)
+        self._set_path(report, dotted_path, with_search_copy(dotted_path, value, pointer))
+        self._cleanup_chunk_orphans(task_id=task_id, dotted_path=dotted_path, keep_part_ids=pointer["parts"])
+        return pointer
+
+    def _set_analysis_field_with_chunk_fallback(self, obj_id, task_id, field_path, value, info=None):
+        # info is included so that mongo hooks (like normalize_files) can get the task_id
+        extra = {"info": info} if info is not None else {}
+        first_exc = None
+        try:
+            mongo_update_one("analysis", {"_id": obj_id}, {"$set": {field_path: value, **extra}}, bypass_document_validation=True)
+            if self.options.get("chunk_large_docs", False):
+                self._cleanup_chunk_orphans(task_id=task_id, dotted_path=field_path)
+            return
+        except (InvalidDocument, OperationFailure) as exc:
+            first_exc = exc
+            if not self._is_doc_too_large(exc):
+                raise
+
+        if not self.options.get("chunk_large_docs", False) or field_path not in CHUNKABLE_NON_QUERY_FIELDS:
+            raise first_exc
+
+        pointer = self._build_chunk_pointer(task_id=task_id, dotted_path=field_path, value=value)
+        try:
+            mongo_update_one("analysis", {"_id": obj_id}, {"$set": {field_path: with_search_copy(field_path, value, pointer), **extra}}, bypass_document_validation=True)
+            self._cleanup_chunk_orphans(task_id=task_id, dotted_path=field_path, keep_part_ids=pointer["parts"])
+        except Exception:
+            self._delete_chunk_part_ids(pointer["parts"])
+            raise
+
+    def _insert_analysis_non_lossy(self, report):
+        from dev_utils.mongo_hooks import _is_chunk_pointer, normalize_files
+
+        # Normalize first so the size checks see the report as it will be stored.
+        report = normalize_files(report)
+        task_id = report["info"]["id"]
+        target_size = int(self.options.get("chunk_large_docs_target_bytes", DEFAULT_TARGET_DOC_SIZE))
+        min_section = int(self.options.get("chunk_large_docs_min_section_bytes", DEFAULT_MIN_SECTION_SIZE))
+        candidates = list(CHUNKABLE_NON_QUERY_FIELDS)
+
+        created = []
+        try:
+            current_size = self._bson_size(report)
+            while current_size > target_size:
+                sized = []
+                for path in candidates:
+                    value = self._get_path(report, path)
+                    if value is None or _is_chunk_pointer(value):
+                        continue
+                    sec_size = self._bson_size({"v": value})
+                    if sec_size >= min_section:
+                        sized.append((sec_size, path, value))
+
+                if not sized:
+                    log.warning(
+                        "Report for task %s is too large (%s bytes), but no chunkable sections remain to be processed.",
+                        task_id,
+                        current_size,
+                    )
+                    # Keep the chunks: run() can still trim the rest with fix_large_docs.
+                    return False
+
+                log.debug("Large report chunking candidates for task %s (current size: %s bytes):", task_id, current_size)
+                for s, p, _ in sorted(sized, key=lambda x: x[0], reverse=True):
+                    log.debug("  - %s: %s bytes", p, s)
+
+                sec_size, path, value = max(sized, key=lambda x: x[0])
+                log.info("Chunking largest section for task %s: '%s' (%s bytes)", task_id, path, sec_size)
+
+                before_ids = set(created)
+                pointer = self._store_chunked_section(report, task_id, path, value)
+                created.extend(pointer.get("parts", []))
+                if set(created) == before_ids:
+                    log.error("Failed to chunk section '%s' for task %s, it seems to have produced no parts.", path, task_id)
+                    raise CuckooReportError(f"Failed chunking section: {path}")
+                current_size = self._bson_size(report)
+
+            mongo_insert_one("analysis", report)
+            return True
+        except Exception:
+            if created:
+                mongo_delete_many(ANALYSIS_CHUNKS_COLL, {"_id": {"$in": created}})
+            raise
 
     def debug_dict_size(self, dct):
         if isinstance(dct, list):
@@ -429,7 +350,7 @@ class MongoDB(Report):
 
     # use this function to hunt down non string key
     def fix_int2str(self, dictionary, current_key_tree=""):
-        for k, v in dictionary.iteritems():
+        for k, v in list(dictionary.items()):
             if not isinstance(k, str):
                 log.error("BAD KEY: %s", ".".join([current_key_tree, str(k)]))
                 dictionary[str(k)] = dictionary.pop(k)
@@ -450,12 +371,49 @@ class MongoDB(Report):
 
         # We insert the info section first to get an _id
         obj_id = mongo_insert_one("analysis", {"info": report["info"]}).inserted_id
+        task_id = report["info"]["id"]
         keys.remove("info")
 
         for key in keys:
             try:
-                # We include info here so that mongo hooks (like normalize_files) can get the task_id
-                mongo_update_one("analysis", {"_id": obj_id}, {"$set": {key: report[key], "info": report["info"]}}, bypass_document_validation=True)
+                if key == "behavior" and isinstance(report[key], dict):
+                    try:
+                        self._set_analysis_field_with_chunk_fallback(
+                            obj_id=obj_id, task_id=task_id, field_path=key, value=report[key], info=report["info"]
+                        )
+                    except (InvalidDocument, OperationFailure) as exc:
+                        # "behavior" is not chunkable as a whole; move just its processtree out
+                        if not self._is_doc_too_large(exc) or not self.options.get("chunk_large_docs", False):
+                            raise
+                        processtree = report[key].get("processtree")
+                        if processtree is None:
+                            raise
+                        pointer = self._build_chunk_pointer(
+                            task_id=task_id,
+                            dotted_path="behavior.processtree",
+                            value=processtree,
+                        )
+                        behavior_with_pointer = dict(report[key])
+                        behavior_with_pointer["processtree"] = with_search_copy("behavior.processtree", processtree, pointer)
+                        try:
+                            mongo_update_one(
+                                "analysis",
+                                {"_id": obj_id},
+                                {"$set": {"behavior": behavior_with_pointer, "info": report["info"]}},
+                                bypass_document_validation=True,
+                            )
+                            self._cleanup_chunk_orphans(
+                                task_id=task_id,
+                                dotted_path="behavior.processtree",
+                                keep_part_ids=pointer["parts"],
+                            )
+                        except Exception:
+                            self._delete_chunk_part_ids(pointer["parts"])
+                            raise
+                else:
+                    self._set_analysis_field_with_chunk_fallback(
+                        obj_id=obj_id, task_id=task_id, field_path=key, value=report[key], info=report["info"]
+                    )
             except InvalidDocument:
                 log.warning("Investigate your key: %s", key)
             except Exception as e:
@@ -471,30 +429,7 @@ class MongoDB(Report):
         if not HAVE_MONGO:
             raise CuckooDependencyError("Unable to import pymongo (install with `pip3 install pymongo`)")
 
-        # move to startup
-        # Set mongo schema version.
-        # TODO: This is not optimal because it run each analysis. Need to run only one time at startup.
-        if "cuckoo_schema" in mongo_collection_names():
-            if mongo_find_one("cuckoo_schema", {}, {"version": 1})["version"] != self.SCHEMA_VERSION:
-                CuckooReportError("Mongo schema version not expected, check data migration tool")
-        else:
-            mongo_insert_one("cuckoo_schema", {"version": self.SCHEMA_VERSION})
-            # Best-effort compound index for tenant-scoped aggregations — only
-            # when multitenancy is enabled (a disabled install stays exactly
-            # upstream; the index backs the scope_match queries that only run
-            # in locked mode).
-            from lib.cuckoo.common.tenancy import multitenancy_config
-
-            if multitenancy_config().enabled:
-                try:
-                    mongo_create_index(
-                        "analysis",
-                        [("info.tenant_id", 1), ("info.visibility", 1), ("info.user_id", 1)],
-                        background=True,
-                        name="tenant_scope_idx",
-                    )
-                except Exception as idx_err:
-                    log.warning("Could not create tenant_scope_idx on analysis collection: %s", idx_err)
+        self._ensure_schema()
 
         # Create a copy of the dictionary. This is done in order to not modify
         # the original dictionary and possibly compromise the following
@@ -511,10 +446,12 @@ class MongoDB(Report):
 
         # trick for distributed api
         main_task_id = None
-        if self.task and (attributes := self.task.get("attributes")):
-            if main_task_id := attributes.get("main_task_id"):
-                with suppress(ValueError, TypeError):
-                    report["info"]["id"] = int(main_task_id)
+        attributes = (self.task or {}).get("attributes") or {}
+        if main_task_id := attributes.get("main_task_id"):
+            with suppress(ValueError, TypeError):
+                report["info"]["id"] = int(main_task_id)
+                # Object storage may have renumbered it already and recorded the real local id.
+                report["info"].setdefault("local_task_id", local_task_id)
 
         if "network" not in report:
             report["network"] = {}
@@ -522,74 +459,23 @@ class MongoDB(Report):
         if "behavior" not in report or not isinstance(report["behavior"], dict):
             report["behavior"] = {"processes": [], "processtree": [], "summary": {}}
 
-        # BRIDGE-REQUIRED backstop (central + MT): every persisted analysis doc MUST carry a globally-unique
-        # 'ui-<central_id>' job_id, because the tenant-scoped own-doc filters key ONLY on it. centralstore
-        # stamps it (order 9998), but it may be DISABLED ([centralstore] enabled=no is the default) or have
-        # raised (e.g. s3 misconfig -> plugins.py logs the CuckooReportError and CONTINUES the chain), either
-        # of which would otherwise insert an UNKEYED doc that no visibility toggle / delete / comment can ever
-        # address -> a silent fail-open (mongo stays permissive) or an unreachable orphan. Refuse the insert
-        # HERE -- the actual DB-write choke point, which runs regardless of centralstore's state -- so the
-        # ui-only invariant is airtight. Single-node / MT-off is unaffected (central_bridge_required() False).
-        if _reject_unbridged_under_mt(report["info"].get("job_id")):
-            raise CuckooReportError(
-                "mongodb: refusing to persist analysis with non-bridged job_id (%r) under multitenancy -- "
-                "central+MT requires [centralstore] enabled to stamp a ui-<central_id> job_id (tenant-isolated "
-                "central submission requires the submit-bridge)" % report["info"].get("job_id")
-            )
+        from lib.cuckoo.common.hooks import run_report_hooks
 
-        # Stamp tenant context so mongo aggregations can be scoped. Use an
-        # INDEPENDENT session (not the processor's shared scoped session) so we
-        # don't leave a transaction open and break processing. Gated on
-        # multitenancy being enabled so a disabled/public install writes EXACTLY
-        # the upstream report shape (no info.tenant_id/user_id/visibility keys);
-        # the migration backfill stamps existing docs when MT is first enabled.
-        from lib.cuckoo.common.tenancy import multitenancy_config
-
-        if multitenancy_config().enabled:
-            # Insert FAIL-CLOSED: stamp private (no owner/tenant) so the doc is never
-            # world/tenant-visible before _reconcile_report_visibility (run()'s finally)
-            # raises it to the authoritative value UNDER the advisory lock. A failed or
-            # late reconcile then leaves the doc private (safe), never stale-permissive,
-            # and partially-built loop_saver docs stay private during the per-key loop.
-            # (The legacy distributed path — main_task_id set — has no submitter tenancy
-            # and stays private; the reconcile is a no-op there.)
-            stamp_tenant_info(report["info"], None)
+        run_report_hooks(report, task=self.task, stage="mongodb")
 
         # Delete old data just before inserting new one to avoid "missing report" window
-        # or data loss if insertion fails during preparation (e.g. OOM)
-        ids_to_delete = {local_task_id, int(report["info"]["id"])}
-        _pre_job_id = report["info"].get("job_id")
-        _central_pre = False
-        try:
-            from lib.cuckoo.common.central_mode import central_mode_config
-
-            _central_pre = central_mode_config().enabled and _is_central_rewritten_id(_pre_job_id)
-        except Exception:
-            _central_pre = False
-        if _central_pre:
-            # Central: the previous version of THIS report is keyed by the globally-unique info.job_id.
-            # Delete ONLY that doc (+ its own call chunks by ObjectId) -- a bare info.id $in over the
-            # re-keyed central id would, in the shared DocumentDB, also destroy a colliding worker-local
-            # doc for ANOTHER tenant (adversarial-review HIGH, write side). Mirrors central_delete_analysis.
-            # info.job_id is the value centralstore.resolve_job_id produced -- and that consumer only honours
-            # a job_id= token in the RAW first comma-position + never a bare 'ui-<N>', matching the
-            # submit-bridge's prefix-anchored enqueue filter, so a client custom that EVADES that filter can't
-            # steer _pre_job_id to a foreign id (a FIRST-position forgery is contained by the bridge topology
-            # -- overwrite + SQS-derived custom -- NOT by this code; see resolve_job_id's durable-fix note).
-            # This scoped delete + the reconcile's unstamped-or-own guard are defence-in-depth on top of that
-            # consumer anchoring, not a substitute. Durable fix: a signed/out-of-band job_id at ingest.
-            try:
-                _old = mongo_find_one("analysis", {"info.job_id": _pre_job_id}, {"_id": 1, "behavior.processes.calls": 1})
-                if _old:
-                    _cids = [c for p in (_old.get("behavior") or {}).get("processes", []) or [] for c in (p.get("calls") or [])]
-                    if _cids:
-                        mongo_delete_many("calls", {"_id": {"$in": _cids}})
-                    mongo_delete_many("analysis", {"_id": _old["_id"]})
-            except Exception:
-                log.exception("central pre-insert scoped delete failed for job_id %s", _pre_job_id)
-        else:
-            log.debug("Deleting previous MongoDB data for Task IDs: %s", ids_to_delete)
-            mongo_delete_data(list(ids_to_delete))
+        # or data loss if insertion fails during preparation (e.g. OOM).
+        # When main_task_id or object-storage bridging renumbered info.id on a worker, never include
+        # worker-local local_task_id (which collides with an unrelated central task in shared MongoDB).
+        report_id = int(report["info"]["id"])
+        renumbered = bool(
+            main_task_id
+            or report["info"].get("local_task_id") is not None
+            or report["info"].get("_renumbered_from") is not None
+        )
+        ids_to_delete = [report_id] if (renumbered and report_id != local_task_id) else sorted({local_task_id, report_id})
+        log.debug("Deleting previous MongoDB data for Task IDs: %s", ids_to_delete)
+        mongo_delete_data(list(ids_to_delete))
 
         new_processes = insert_calls(report, mongodb=True)
         # Store the results in the report.
@@ -597,7 +483,8 @@ class MongoDB(Report):
 
         # Store iocs as file
         if reporting_conf.mongodb.dump_iocs:
-            dump_iocs(report, local_task_id)
+            # this node's own task directory, even when the report was renumbered to another server's id
+            dump_iocs(report, int(report["info"].get("local_task_id") or local_task_id))
 
         ensure_valid_utf8(report)
         gc.collect()
@@ -611,6 +498,16 @@ class MongoDB(Report):
             # Check for error codes indicating the BSON object was too large
             # (10334 BSONObjectTooLarge) or the maximum nested object depth was
             # exceeded (15 Overflow).
+            if e.code == 10334 and self.options.get("chunk_large_docs", False):
+                log.warning("Got MongoDB OperationFailure (code %d); switching to chunked storage: %s", e.code, e)
+                stored = False
+                try:
+                    stored = self._insert_analysis_non_lossy(report)
+                except Exception as chunk_err:
+                    log.exception("Chunked storage failed for Task %s: %s", report["info"]["id"], chunk_err)
+                if stored:
+                    run_report_hooks(report, task=self.task, stage="post_mongodb")
+                    return
             if e.code in (10334, 15):
                 log.warning("Got MongoDB OperationFailure (code %d); pruning behavior.processtree children", e.code)
                 processtree = report.get("behavior", {}).get("processtree") or []
@@ -624,13 +521,27 @@ class MongoDB(Report):
                     if "behavior" in report and isinstance(report["behavior"], dict):
                         report["behavior"]["processtree"] = []
                     mongo_insert_one("analysis", report)
+            else:
+                log.exception("Failed to store report in MongoDB for Task %s: %s", report["info"]["id"], e)
+                return
         except InvalidDocument as e:
             if str(e).startswith("cannot encode object") or "must not contain" in str(e):
                 self.loop_saver(report)
+                run_report_hooks(report, task=self.task, stage="post_mongodb")
                 return
-            parent_key, psize = self.debug_dict_size(report)[0]
-            log.warning("Largest parent key: %s (%d MB)", parent_key, int(psize) // MEGABYTE)
-            if self.options.get("fix_large_docs"):
+
+            stored = False
+            if self.options.get("chunk_large_docs", False):
+                log.warning("Large analysis document detected; switching to chunked storage: %s", e)
+                try:
+                    stored = self._insert_analysis_non_lossy(report)
+                except Exception as chunk_err:
+                    if not self.options.get("fix_large_docs"):
+                        raise
+                    log.exception("Chunked storage failed for Task %s; falling back to fix_large_docs: %s", report["info"]["id"], chunk_err)
+            if not stored and self.options.get("fix_large_docs"):
+                parent_key, psize = self.debug_dict_size(report)[0]
+                log.warning("Largest parent key: %s (%d MB)", parent_key, int(psize) // MEGABYTE)
                 # Delete the problem keys and check for more
                 error_saved = True
                 size_filter = MONGOSIZELIMIT
@@ -673,13 +584,14 @@ class MongoDB(Report):
 
                 if error_saved:
                     log.error("Failed to insert report into MongoDB even after attempting to fix large documents for Task %s", report["info"]["id"])
+            elif not stored:
+                # Chunks made before chunking ran out of sections belong to a report that is not stored.
+                mongo_delete_many(ANALYSIS_CHUNKS_COLL, {"task_id": int(report["info"]["id"])})
+                raise CuckooReportError(
+                    f"Failed to insert MongoDB report for task {report['info']['id']}: {e}"
+                ) from e
         except Exception as e:
             log.exception("Failed to store report in MongoDB for Task %s: %s", report["info"]["id"], e)
-        finally:
-            # Raise the fail-closed-private doc to the authoritative visibility under
-            # set_task_visibility's advisory lock, so a toggle that raced this report
-            # can't leave mongo more permissive than SQL. Runs on every exit path (incl.
-            # the loop_saver / fix_large_docs returns) and NEVER raises. MT-off and the
-            # legacy-dist path are no-ops; on non-postgres the mongo write still runs but
-            # unserialized (the fail-closed insert keeps that window safe).
-            _reconcile_report_visibility(main_task_id, local_task_id, ids_to_delete, report["info"].get("job_id"))
+            return
+
+        run_report_hooks(report, task=self.task, stage="post_mongodb")

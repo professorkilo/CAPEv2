@@ -18,6 +18,11 @@ Set-MpPreference -ExclusionPath C:\ -DisableRemovableDriveScanning $true -Disabl
 Write-Output "Disabling Firewall..."
 Set-NetFirewallProfile -Profile Domain, Public, Private -Enabled False
 
+Write-Output "Disabling UAC (User Account Control)..."
+Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" -Name "EnableLUA" -Type DWord -Value 0
+Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" -Name "ConsentPromptBehaviorAdmin" -Type DWord -Value 0
+Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" -Name "PromptOnSecureDesktop" -Type DWord -Value 0
+
 
 # https://stackoverflow.com/a/68843405
 Write-Output "Disabling SmartScreen Filter..."
@@ -84,6 +89,8 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
  Register-ScheduledTask -TaskName $jobname -Action $action -Trigger $trigger -RunLevel Highest -User $username -Password $password -Settings $settings
 #>
 
+# Note: Skip deleting WindowsApps if installing Python 3.14+ via the Python Install Manager (PEP 773),
+# which places its py/python shims in %LOCALAPPDATA%\Microsoft\WindowsApps.
 if (Test-Path "C:\Users\Default\AppData\Local\Microsoft\WindowsApp") {
     Write-Output "Remove WindowsApp to prevent MS StoreStartup"
     Remove-Item -path "C:\Users\Default\AppData\Local\Microsoft\WindowsApp" -recurse

@@ -4,7 +4,9 @@
 
 import argparse
 import base64
+import contextlib
 import enum
+import errno
 import http.server
 import ipaddress
 import json
@@ -22,11 +24,12 @@ import sys
 import tempfile
 import time
 import traceback
-from email.parser import BytesParser
+from email.message import EmailMessage
+from email.parser import BytesHeaderParser
 from email.policy import default as email_policy
-from io import BytesIO, StringIO
-from threading import Lock
-from typing import Iterable
+from io import BufferedIOBase, BytesIO, StringIO
+from threading import Lock, RLock, Thread, local as thread_local
+from typing import Any, Dict, IO, Iterable, Optional, Tuple, Union
 from urllib.parse import parse_qs
 from zipfile import ZipFile
 
@@ -45,7 +48,7 @@ if sys.version_info[:2] < (3, 6):
 #if sys.maxsize > 2**32 and sys.platform == "win32":
 #    sys.exit("You should install python3 x86! not x64")
 
-AGENT_VERSION = "0.23"
+AGENT_VERSION = "0.27"
 AGENT_FEATURES = [
     "execpy",
     "execute",
@@ -61,15 +64,69 @@ if sys.platform == "win32":
     AGENT_FEATURES.append("mutex")
     AGENT_FEATURES.append("browser_extension")
     MUTEX_TIMEOUT_MS = 500
-    from ctypes import WinError, windll
+    from ctypes import WinError, windll, wintypes
 
     kernel32 = windll.kernel32
+    kernel32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.OpenMutexW.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+    kernel32.ReleaseMutex.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
     SYNCHRONIZE = 0x100000
     ERROR_FILE_NOT_FOUND = 0x2
     WAIT_ABANDONED = 0x00000080
     WAIT_OBJECT_0 = 0x0
     WAIT_TIMEOUT = 0x102
     WAIT_FAILED = 0xFFFFFFFF
+
+
+class ThreadSafeStringIO(StringIO):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._lock = RLock()
+
+    def write(self, s):
+        with self._lock:
+            return super().write(s)
+
+    def writelines(self, lines):
+        with self._lock:
+            return super().writelines(lines)
+
+    def getvalue(self):
+        with self._lock:
+            return super().getvalue()
+
+    def flush(self):
+        with self._lock:
+            return super().flush()
+
+    def truncate(self, size=None):
+        with self._lock:
+            return super().truncate(size)
+
+    def seek(self, pos, whence=0):
+        with self._lock:
+            return super().seek(pos, whence)
+
+    def read(self, size=-1):
+        with self._lock:
+            return super().read(size)
+
+    def readline(self, size=-1):
+        with self._lock:
+            return super().readline(size)
+
+    def readlines(self, hint=-1):
+        with self._lock:
+            return super().readlines(hint)
+
+    def close(self):
+        with self._lock:
+            return super().close()
 
 
 class Status(enum.IntEnum):
@@ -99,10 +156,12 @@ TERMINAL_STATUSES = [Status.COMPLETE, Status.FAILED, Status.EXCEPTION]
 
 AGENT_BROWSER_EXT_PATH = ""
 AGENT_BROWSER_LOCK = Lock()
+_SHUTDOWN_LOCK = Lock()
+_STATE_LOCK = RLock()
 ANALYZER_FOLDER = ""
 agent_mutexes: dict = {}
 """Holds handles of mutexes held by the agent."""
-state = {
+state: Dict[str, Any] = {
     "status": Status.INIT,
     "description": "",
     "async_subprocess": None,
@@ -110,34 +169,441 @@ state = {
 }
 
 
+def _default_file_mode() -> int:
+    if os.name == "nt":
+        return 0o666
+    cur_umask = os.umask(0o022)
+    os.umask(cur_umask)
+    return 0o666 & ~cur_umask
+
+
+_DEFAULT_FILE_MODE = _default_file_mode()
+
+
+_MULTIPART_CHUNK_SIZE = 1024 * 1024
+_MULTIPART_MEMORY_LIMIT = 1024 * 1024
+_MAX_PART_HEADER_BYTES = 64 * 1024
+_MAX_BOUNDARY_LWSP = 4096
+
+
+class _FormParseError(ValueError):
+    """Raised when an HTTP request body has invalid form or multipart framing."""
+
+
+class _BoundedReader:
+    """Read at most *limit* bytes from an underlying binary stream."""
+
+    def __init__(self, rfile: Union[BufferedIOBase, IO[bytes]], limit: int) -> None:
+        self._rfile = rfile
+        self.remaining = max(0, limit)
+
+    def read(self, size: int = _MULTIPART_CHUNK_SIZE) -> bytes:
+        if self.remaining <= 0:
+            return b""
+        to_read = self.remaining if size < 0 else min(size, self.remaining)
+        if to_read <= 0:
+            return b""
+        data = self._rfile.read(to_read)
+        if not data:
+            self.remaining = 0
+            return b""
+        self.remaining -= len(data)
+        return data
+
+    def drain(self, chunk_size: int = _MULTIPART_CHUNK_SIZE) -> None:
+        while self.remaining > 0:
+            if not self.read(chunk_size):
+                break
+
+
+class _SpilledTempFile:
+    """NamedTemporaryFile wrapper that supports zero-copy move_to() and unlinks on close()."""
+
+    def __init__(self) -> None:
+        self._fp: IO[bytes] = tempfile.NamedTemporaryFile("w+b", prefix="cape-part-", delete=False)
+        self.name: str = self._fp.name
+        self._moved = False
+
+    @property
+    def closed(self) -> bool:
+        return self._fp.closed
+
+    def write(self, data: Union[bytes, bytearray]) -> int:
+        return self._fp.write(data)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._fp.read(size)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._fp.seek(offset, whence)
+
+    def seekable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._fp.tell()
+
+    def flush(self) -> None:
+        self._fp.flush()
+
+    def move_to(self, dest_path: str) -> None:
+        self._fp.flush()
+        self._fp.close()
+        try:
+            os.replace(self.name, dest_path)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            dest_dir = os.path.dirname(os.path.abspath(dest_path)) or "."
+            fd, tmp_dest = tempfile.mkstemp(prefix=".cape-part-", dir=dest_dir)
+            try:
+                with os.fdopen(fd, "wb") as dst_fp, open(self.name, "rb") as src_fp:
+                    shutil.copyfileobj(src_fp, dst_fp, 10 * 1024 * 1024)
+                os.replace(tmp_dest, dest_path)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_dest)
+                raise
+            with contextlib.suppress(OSError):
+                os.unlink(self.name)
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.chmod(dest_path, _DEFAULT_FILE_MODE)
+        self._moved = True
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self._fp.close()
+        if not self._moved and self.name:
+            with contextlib.suppress(OSError):
+                os.unlink(self.name)
+
+
+class _PartFileSink:
+    """Buffer small uploaded files in BytesIO and spill larger ones to a temporary file."""
+
+    def __init__(self, max_mem_bytes: int = _MULTIPART_MEMORY_LIMIT) -> None:
+        self._max_mem_bytes = max_mem_bytes
+        self._buf: Any = BytesIO()
+        self._size = 0
+        self._spilled = False
+
+    def write(self, data: Union[bytes, bytearray]) -> None:
+        if not data:
+            return
+        next_size = self._size + len(data)
+        if not self._spilled and next_size > self._max_mem_bytes:
+            tmp: Any = _SpilledTempFile()
+            self._buf.seek(0)
+            shutil.copyfileobj(self._buf, tmp)
+            self._buf.close()
+            self._buf = tmp
+            self._spilled = True
+        self._buf.write(data)
+        self._size = next_size
+
+    def finish(self) -> IO[bytes]:
+        self._buf.seek(0)
+        return self._buf
+
+    def close(self) -> None:
+        self._buf.close()
+
+
+def _parse_multipart_stream(
+    reader: _BoundedReader,
+    boundary_bytes: bytes,
+    chunk_size: int = _MULTIPART_CHUNK_SIZE,
+    spool_max_bytes: int = _MULTIPART_MEMORY_LIMIT,
+) -> Tuple[Dict[str, str], Dict[str, IO[bytes]]]:
+    """Stream-parse a multipart/form-data body without buffering whole files in RAM."""
+    form: Dict[str, str] = {}
+    files: Dict[str, IO[bytes]] = {}
+    dash_boundary = b"--" + boundary_bytes
+    buf = bytearray()
+    skipped_preamble = False
+
+    try:
+        min_open = len(dash_boundary) + 4
+        while len(buf) < min_open:
+            chunk = reader.read(chunk_size)
+            if not chunk:
+                break
+            buf.extend(chunk)
+
+        nl = b"\r\n"
+        while True:
+            pos = -1
+            if not skipped_preamble and buf.startswith(dash_boundary):
+                pos = 0
+            else:
+                idx_crlf = buf.find(b"\r\n" + dash_boundary)
+                idx_lf = buf.find(b"\n" + dash_boundary)
+                candidates = [idx + 2 for idx in (idx_crlf,) if idx != -1] + [
+                    idx + 1 for idx in (idx_lf,) if idx != -1 and (idx == 0 or buf[idx - 1] != 0x0D)
+                ]
+                if candidates:
+                    pos = min(candidates)
+
+            if pos != -1:
+                after = pos + len(dash_boundary)
+                while len(buf) < after + 4:
+                    chunk = reader.read(chunk_size)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                ws_end = after
+                while ws_end < len(buf) and buf[ws_end] in (0x20, 0x09):
+                    if ws_end - after >= _MAX_BOUNDARY_LWSP:
+                        raise _FormParseError("Multipart boundary trailing whitespace exceeds maximum size")
+                    ws_end += 1
+                    if ws_end == len(buf):
+                        chunk = reader.read(chunk_size)
+                        if chunk:
+                            buf.extend(chunk)
+                while len(buf) < ws_end + 2:
+                    chunk = reader.read(chunk_size)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                if buf[after : after + 2] == b"--":
+                    reader.drain(chunk_size)
+                    return form, files
+                if buf[ws_end : ws_end + 2] == b"\r\n":
+                    nl = b"\r\n"
+                    del buf[: ws_end + 2]
+                    break
+                if buf[ws_end : ws_end + 1] == b"\n":
+                    nl = b"\n"
+                    del buf[: ws_end + 1]
+                    break
+                del buf[: pos + 2]
+                skipped_preamble = True
+                continue
+
+            keep = len(dash_boundary) + 2
+            if len(buf) > keep:
+                del buf[:-keep]
+                skipped_preamble = True
+            chunk = reader.read(chunk_size)
+            if not chunk:
+                raise _FormParseError("Missing multipart boundary")
+            buf.extend(chunk)
+
+        delimiter = nl + dash_boundary
+        header_sep = nl + nl
+
+        while True:
+            while not buf.startswith(nl) and header_sep not in buf:
+                if len(buf) > _MAX_PART_HEADER_BYTES:
+                    raise _FormParseError("Multipart part headers exceed maximum size")
+                chunk = reader.read(chunk_size)
+                if not chunk:
+                    raise _FormParseError("Incomplete multipart part headers")
+                buf.extend(chunk)
+
+            if buf.startswith(nl):
+                header_bytes = b""
+                del buf[: len(nl)]
+            else:
+                sep_idx = buf.index(header_sep)
+                header_bytes = bytes(buf[:sep_idx])
+                del buf[: sep_idx + len(header_sep)]
+
+            part_msg = BytesHeaderParser(EmailMessage, policy=email_policy).parsebytes(header_bytes + b"\r\n\r\n")
+            raw_name = part_msg.get_param("name", header="content-disposition")
+            if isinstance(raw_name, tuple):
+                name: Optional[str] = raw_name[2]
+            elif isinstance(raw_name, str):
+                name = raw_name
+            else:
+                name = None
+            filename = part_msg.get_filename()
+            charset = part_msg.get_content_charset("utf-8") or "utf-8"
+
+            file_sink: Optional[_PartFileSink] = _PartFileSink(spool_max_bytes) if (name and filename) else None
+            form_buf: Optional[bytearray] = bytearray() if (name and not filename) else None
+
+            try:
+                is_closing = False
+                while True:
+                    idx = buf.find(delimiter)
+                    if idx != -1:
+                        after_delim = idx + len(delimiter)
+                        while len(buf) < after_delim + 4:
+                            chunk = reader.read(chunk_size)
+                            if not chunk:
+                                break
+                            buf.extend(chunk)
+                        ws_end = after_delim
+                        while ws_end < len(buf) and buf[ws_end] in (0x20, 0x09):
+                            if ws_end - after_delim >= _MAX_BOUNDARY_LWSP:
+                                raise _FormParseError("Multipart boundary trailing whitespace exceeds maximum size")
+                            ws_end += 1
+                            if ws_end == len(buf):
+                                chunk = reader.read(chunk_size)
+                                if chunk:
+                                    buf.extend(chunk)
+                        while len(buf) < ws_end + 2:
+                            chunk = reader.read(chunk_size)
+                            if not chunk:
+                                break
+                            buf.extend(chunk)
+                        if buf[after_delim : after_delim + 2] == b"--":
+                            if idx > 0:
+                                if file_sink is not None:
+                                    file_sink.write(buf[:idx])
+                                elif form_buf is not None:
+                                    form_buf.extend(buf[:idx])
+                            del buf[: after_delim + 2]
+                            is_closing = True
+                            break
+                        if buf[ws_end : ws_end + 2] == b"\r\n":
+                            if idx > 0:
+                                if file_sink is not None:
+                                    file_sink.write(buf[:idx])
+                                elif form_buf is not None:
+                                    form_buf.extend(buf[:idx])
+                            del buf[: ws_end + 2]
+                            is_closing = False
+                            break
+                        if buf[ws_end : ws_end + 1] == b"\n":
+                            if idx > 0:
+                                if file_sink is not None:
+                                    file_sink.write(buf[:idx])
+                                elif form_buf is not None:
+                                    form_buf.extend(buf[:idx])
+                            del buf[: ws_end + 1]
+                            is_closing = False
+                            break
+                        # False boundary prefix inside binary payload; flush past the leading newline.
+                        if file_sink is not None:
+                            file_sink.write(buf[: idx + 1])
+                        elif form_buf is not None:
+                            form_buf.extend(buf[: idx + 1])
+                        del buf[: idx + 1]
+                        continue
+
+                    safe_len = len(buf) - (len(delimiter) - 1)
+                    if safe_len > 0:
+                        if file_sink is not None:
+                            file_sink.write(buf[:safe_len])
+                        elif form_buf is not None:
+                            form_buf.extend(buf[:safe_len])
+                        del buf[:safe_len]
+                    chunk = reader.read(chunk_size)
+                    if not chunk:
+                        raise _FormParseError("Incomplete multipart/form-data body")
+                    buf.extend(chunk)
+
+                if name:
+                    if file_sink is not None:
+                        if name in files:
+                            files[name].close()
+                        files[name] = file_sink.finish()
+                        file_sink = None
+                    elif form_buf is not None:
+                        try:
+                            form[name] = form_buf.decode(charset, errors="replace")
+                        except LookupError:
+                            form[name] = form_buf.decode("utf-8", errors="replace")
+            finally:
+                if file_sink is not None:
+                    file_sink.close()
+
+            if is_closing:
+                reader.drain(chunk_size)
+                break
+    except Exception:
+        for file_obj in files.values():
+            try:
+                file_obj.close()
+            except Exception:
+                pass
+        raise
+
+    return form, files
+
+
 class MiniHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
     server_version = "CAPE Agent"
+    httpd: "MiniHTTPServer"
+    multipart_chunk_size: int = _MULTIPART_CHUNK_SIZE
+    multipart_memory_limit: int = _MULTIPART_MEMORY_LIMIT
 
-    def _parse_form_and_files(self):
-        content_length = int(self.headers.get("Content-Length", "0") or 0)
+    def log_message(self, format: str, *args: Any) -> None:
+        try:
+            super().log_message(format, *args)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _close_files(files: Dict[str, IO[bytes]]) -> None:
+        for file_obj in files.values():
+            try:
+                file_obj.close()
+            except Exception:
+                pass
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+
+    def _send_json_response(self, ret: "jsonify") -> None:
+        try:
+            ret.init()
+            self.send_response(ret.status_code)
+            ret.headers(self)
+            self.end_headers()
+            self.wfile.write(ret.json().encode())
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def _parse_form_and_files(self) -> Tuple[Dict[str, str], Dict[str, IO[bytes]]]:
+        try:
+            content_length = max(0, int(self.headers.get("Content-Length", "0") or 0))
+        except ValueError as exc:
+            raise _FormParseError("Invalid Content-Length header") from exc
+
         content_type = self.headers.get("Content-Type", "")
         media_type = content_type.split(";", 1)[0].strip().lower()
-        body = self.rfile.read(content_length) if content_length > 0 else b""
-
-        form = {}
-        files = {}
 
         if media_type == "multipart/form-data":
-            message = BytesParser(policy=email_policy).parsebytes(
-                b"Content-Type: " + content_type.encode("utf-8") + b"\r\n\r\n" + body
+            if content_length <= 0:
+                return {}, {}
+            ct_msg = BytesHeaderParser(EmailMessage, policy=email_policy).parsebytes(
+                b"Content-Type: " + content_type.encode("utf-8", errors="surrogateescape") + b"\r\n\r\n"
             )
-            for part in message.iter_parts():
-                name = part.get_param("name", header="content-disposition")
-                if not name:
-                    continue
-                filename = part.get_filename()
-                payload = part.get_payload(decode=True) or b""
-                if filename:
-                    files[name] = BytesIO(payload)
-                else:
-                    charset = part.get_content_charset("utf-8")
-                    form[name] = payload.decode(charset, errors="replace")
-        elif media_type == "application/x-www-form-urlencoded":
+            raw_boundary = ct_msg.get_param("boundary")
+            if isinstance(raw_boundary, tuple):
+                boundary_str: Optional[str] = raw_boundary[2]
+            elif isinstance(raw_boundary, str):
+                boundary_str = raw_boundary
+            else:
+                boundary_str = None
+            if not boundary_str:
+                raise _FormParseError("Missing boundary in multipart/form-data Content-Type")
+            boundary_bytes = boundary_str.encode("utf-8", errors="surrogateescape")
+            reader = _BoundedReader(self.rfile, content_length)
+            return _parse_multipart_stream(
+                reader,
+                boundary_bytes,
+                chunk_size=self.multipart_chunk_size,
+                spool_max_bytes=self.multipart_memory_limit,
+            )
+
+        body = self.rfile.read(content_length) if content_length > 0 else b""
+        form: Dict[str, str] = {}
+        files: Dict[str, IO[bytes]] = {}
+        if media_type == "application/x-www-form-urlencoded":
             # Match cgi.FieldStorage default behavior: ignore blank form values.
             parsed = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=False)
             form = {k: v[-1] if v else "" for k, v in parsed.items()}
@@ -154,17 +620,47 @@ class MiniHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self):
         request.client_ip, request.client_port = self.client_address
-        request.form, request.files = self._parse_form_and_files()
+        request.form = {}
+        request.files = {}
         request.method = "POST"
+        if not self.httpd.is_client_allowed(self.path, request.method):
+            return
+        try:
+            request.form, request.files = self._parse_form_and_files()
+        except _FormParseError as exc:
+            self._send_json_response(json_error(400, f"Invalid form data: {exc}"))
+            return
 
-        self.httpd.handle(self)
+        try:
+            self.httpd.handle(self)
+        finally:
+            self._close_files(request.files)
+            request.files = {}
 
     def do_DELETE(self):
         request.client_ip, request.client_port = self.client_address
-        request.form, request.files = self._parse_form_and_files()
+        request.form = {}
+        request.files = {}
         request.method = "DELETE"
+        if not self.httpd.is_client_allowed(self.path, request.method):
+            return
+        try:
+            request.form, request.files = self._parse_form_and_files()
+        except _FormParseError as exc:
+            self._send_json_response(json_error(400, f"Invalid form data: {exc}"))
+            return
 
-        self.httpd.handle(self)
+        try:
+            self.httpd.handle(self)
+        finally:
+            self._close_files(request.files)
+            request.files = {}
+
+
+class _AgentTCPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 128
 
 
 class MiniHTTPServer:
@@ -173,6 +669,7 @@ class MiniHTTPServer:
 
         # Reference back to the server.
         self.handler.httpd = self
+        self._shutdown_started = False
 
         self.routes = {
             "GET": [],
@@ -186,14 +683,19 @@ class MiniHTTPServer:
         port: int = 8000,
         event = None,
     ):
-        socketserver.ThreadingTCPServer.allow_reuse_address = True
-        self.s = socketserver.ThreadingTCPServer((str(host), port), self.handler)
+        self.handler.httpd = self
+        self._shutdown_started = False
+        request.environ["werkzeug.server.shutdown"] = self.shutdown
+        self.s = _AgentTCPServer((str(host), port), self.handler)
 
         # tell anyone waiting that they're good to go
         if event:
             event.set()
 
-        self.s.serve_forever()
+        try:
+            self.s.serve_forever()
+        finally:
+            self.s.server_close()
 
     def route(self, path: str, methods: Iterable[str] = ["GET"]):
         def register(fn):
@@ -203,38 +705,70 @@ class MiniHTTPServer:
 
         return register
 
-    def handle(self, obj):
-        if "client_ip" in state and request.client_ip != state["client_ip"]:
+    @staticmethod
+    def is_client_allowed(path: str, method: Optional[str]) -> bool:
+        with _STATE_LOCK:
+            has_pin = "client_ip" in state
+            pinned_ip = state.get("client_ip")
+        if has_pin and request.client_ip != pinned_ip:
             if request.client_ip != "127.0.0.1":
+                return False
+            if path not in ["/status", "/browser_extension"] or method != "POST":
+                return False
+        return True
+
+    def handle(self, obj):
+        if not self.is_client_allowed(obj.path, request.method):
+            return
+
+        request.in_handle = True
+        request.shutdown_requested = False
+        try:
+            for route, fn in self.routes[obj.command]:
+                if route.match(obj.path):
+                    ret = fn()
+                    break
+            else:
+                ret = json_error(404, message="Route not found")
+
+            try:
+                ret.init()
+                obj.send_response(ret.status_code)
+                ret.headers(obj)
+                obj.end_headers()
+
+                if isinstance(ret, jsonify):
+                    obj.wfile.write(ret.json().encode())
+                elif isinstance(ret, send_file):
+                    ret.write(obj, obj.wfile)
+                obj.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+
+            if request.shutdown_requested:
+                self.close_connection = True
+                obj.close_connection = True
+                if hasattr(self, "s"):
+                    self._trigger_server_shutdown()
+        finally:
+            request.in_handle = False
+
+    def _trigger_server_shutdown(self):
+        with _SHUTDOWN_LOCK:
+            if self._shutdown_started:
                 return
-            if obj.path not in ["/status", "/browser_extension"] or request.method != "POST":
-                return
-
-        for route, fn in self.routes[obj.command]:
-            if route.match(obj.path):
-                ret = fn()
-                break
-        else:
-            ret = json_error(404, message="Route not found")
-
-        ret.init()
-        obj.send_response(ret.status_code)
-        ret.headers(obj)
-        obj.end_headers()
-
-        if isinstance(ret, jsonify):
-            obj.wfile.write(ret.json().encode())
-        elif isinstance(ret, send_file):
-            ret.write(obj, obj.wfile)
-
-        if hasattr(self, "s") and self.s._BaseServer__shutdown_request:
-            self.close_connection = True
+            self._shutdown_started = True
+        Thread(target=self.s.shutdown, daemon=True).start()
 
     def shutdown(self):
-        # BaseServer also features a .shutdown() method, but you can't use
-        # that from the same thread as that will deadlock the whole thing.
+        # Calling BaseServer.shutdown() directly on the serve_forever() thread
+        # would deadlock, so defer until after response flush inside handle()
+        # and run shutdown() on a daemon thread via the public API.
         if hasattr(self, "s"):
-            self.s._BaseServer__shutdown_request = True
+            if request.in_handle:
+                request.shutdown_requested = True
+            else:
+                self._trigger_server_shutdown()
         else:
             # When running unit tests in Windows, the system would hang here,
             # until this `exit(1)` was added.
@@ -301,7 +835,7 @@ class send_file:
                 try:
                     sock.write(line)
                 except (BrokenPipeError, ConnectionResetError):
-                    httplog.log_message(f"Client disconnected while reading {self.path}")
+                    httplog.log_message("Client disconnected while reading %s", self.path)
                     break
 
     def write(self, httplog, sock):
@@ -320,22 +854,86 @@ class send_file:
                     sock.write(buf)
                     buf = f.read(1024 * 1024)
         except Exception as ex:
-            httplog.log_error(f"Error reading file {self.path}: {ex}")
+            httplog.log_error("Error reading file %s: %s", self.path, ex)
 
     def headers(self, obj):
         if self.length is not None:
             obj.send_header("Content-Length", self.length)
 
 
-class request:
-    form: dict = {}
-    files: dict = {}
-    client_ip = None
-    client_port = None
-    method = None
-    environ = {
-        "werkzeug.server.shutdown": lambda: app.shutdown(),
-    }
+class _RequestContext:
+    def __init__(self) -> None:
+        self._local = thread_local()
+        self.environ: Dict[str, Any] = {
+            "werkzeug.server.shutdown": lambda: app.shutdown(),
+        }
+
+    @property
+    def form(self) -> Dict[str, Any]:
+        val = getattr(self._local, "form", None)
+        if val is None:
+            val = {}
+            self._local.form = val
+        return val
+
+    @form.setter
+    def form(self, value: Dict[str, Any]) -> None:
+        self._local.form = value
+
+    @property
+    def files(self) -> Dict[str, Any]:
+        val = getattr(self._local, "files", None)
+        if val is None:
+            val = {}
+            self._local.files = val
+        return val
+
+    @files.setter
+    def files(self, value: Dict[str, Any]) -> None:
+        self._local.files = value
+
+    @property
+    def client_ip(self) -> Optional[str]:
+        return getattr(self._local, "client_ip", None)
+
+    @client_ip.setter
+    def client_ip(self, value: Optional[str]) -> None:
+        self._local.client_ip = value
+
+    @property
+    def client_port(self) -> Optional[int]:
+        return getattr(self._local, "client_port", None)
+
+    @client_port.setter
+    def client_port(self, value: Optional[int]) -> None:
+        self._local.client_port = value
+
+    @property
+    def method(self) -> Optional[str]:
+        return getattr(self._local, "method", None)
+
+    @method.setter
+    def method(self, value: Optional[str]) -> None:
+        self._local.method = value
+
+    @property
+    def in_handle(self) -> bool:
+        return bool(getattr(self._local, "in_handle", False))
+
+    @in_handle.setter
+    def in_handle(self, value: bool) -> None:
+        self._local.in_handle = value
+
+    @property
+    def shutdown_requested(self) -> bool:
+        return bool(getattr(self._local, "shutdown_requested", False))
+
+    @shutdown_requested.setter
+    def shutdown_requested(self, value: bool) -> None:
+        self._local.shutdown_requested = value
+
+
+request = _RequestContext()
 
 
 app: MiniHTTPServer = MiniHTTPServer()
@@ -380,32 +978,35 @@ def get_index():
 
 def get_subprocess_status():
     """Return the subprocess status."""
-    async_subprocess = state.get("async_subprocess")
     message = "Analysis status"
-    exitcode = async_subprocess.poll()
-    if exitcode is None or (sys.platform == "win32" and exitcode == 259):
-        # Process is still running.
-        state["status"] = Status.RUNNING
+    with _STATE_LOCK:
+        async_subprocess = state.get("async_subprocess")
+        if async_subprocess is None:
+            return json_success(message=message, status=str(state.get("status")), description=state.get("description"))
+        exitcode = async_subprocess.poll()
+        if exitcode is None or (sys.platform == "win32" and exitcode == 259):
+            # Process is still running.
+            state["status"] = Status.RUNNING
+            return json_success(
+                message=message,
+                status=str(state.get("status")),
+                description=state.get("description"),
+                process_id=async_subprocess.pid,
+            )
+        # Process completed; reset async subprocess state.
+        state["async_subprocess"] = None
+        if exitcode == 0:
+            state["status"] = Status.COMPLETE
+            state["description"] = ""
+        else:
+            state["status"] = Status.FAILED
+            state["description"] = f"Exited with exit code {exitcode}"
         return json_success(
             message=message,
             status=str(state.get("status")),
             description=state.get("description"),
-            process_id=async_subprocess.pid,
+            exitcode=exitcode,
         )
-    # Process completed; reset async subprocess state.
-    state["async_subprocess"] = None
-    if exitcode == 0:
-        state["status"] = Status.COMPLETE
-        state["description"] = ""
-    else:
-        state["status"] = Status.FAILED
-        state["description"] = f"Exited with exit code {exitcode}"
-    return json_success(
-        message=message,
-        status=str(state.get("status")),
-        description=state.get("description"),
-        exitcode=exitcode,
-    )
 
 
 def open_mutex(mutex_name):
@@ -448,9 +1049,10 @@ def release_mutex(hndl_mutex):
 
 @app.route("/status")
 def get_status():
-    if state["status"] != Status.COMPLETE and state.get("async_subprocess") is not None:
-        return get_subprocess_status()
-    return json_success("Analysis status", status=str(state.get("status")), description=state.get("description"))
+    with _STATE_LOCK:
+        if state["status"] not in TERMINAL_STATUSES and state.get("async_subprocess") is not None:
+            return get_subprocess_status()
+        return json_success("Analysis status", status=str(state.get("status")), description=state.get("description"))
 
 
 @app.route("/mutex", methods=["POST"])
@@ -500,19 +1102,21 @@ def put_status():
     except ValueError:
         return json_error(400, "No valid status has been provided")
 
-    # If the new status is terminal, unset the async subprocess so /status reports
-    # the final analysis state rather than the child process state.
-    if status in TERMINAL_STATUSES:
-        state["async_subprocess"] = None
+    description = request.form.get("description")
+    with _STATE_LOCK:
+        # If the new status is terminal, unset the async subprocess so /status reports
+        # the final analysis state rather than the child process state.
+        if status in TERMINAL_STATUSES:
+            state["async_subprocess"] = None
 
-    state["status"] = status
-    state["description"] = request.form.get("description")
+        state["status"] = status
+        state["description"] = description
     return json_success("Analysis status updated")
 
 
 @app.route("/logs")
 def get_logs():
-    if isinstance(sys.stdout, StringIO):
+    if isinstance(sys.stdout, StringIO) and isinstance(sys.stderr, StringIO):
         stdoutbuf = sys.stdout.getvalue()
         stderrbuf = sys.stderr.getvalue()
     else:
@@ -593,11 +1197,17 @@ def do_store():
         return json_error(400, "No file has been provided")
 
     try:
-        dirpath = os.path.dirname(request.form["filepath"])
+        filepath = request.form["filepath"]
+        dirpath = os.path.dirname(filepath)
         if dirpath:
             os.makedirs(dirpath, exist_ok=True)
-        with open(request.form["filepath"], "wb") as f:
-            shutil.copyfileobj(request.files["file"], f, 10 * 1024 * 1024)
+        uploaded = request.files["file"]
+        move_to = getattr(uploaded, "move_to", None)
+        if callable(move_to):
+            move_to(filepath)
+        else:
+            with open(filepath, "wb") as f:
+                shutil.copyfileobj(uploaded, f, 10 * 1024 * 1024)
     except Exception as ex:
         return json_exception(f"Error storing file: {ex}")
 
@@ -657,7 +1267,10 @@ def do_remove():
 
 @app.route("/execute", methods=["POST"])
 def do_execute():
-    local_ip = socket.gethostbyname(socket.gethostname())
+    try:
+        local_ip = socket.gethostbyname(socket.gethostname())
+    except OSError:
+        local_ip = "127.0.0.1"
 
     if "command" not in request.form:
         return json_error(400, "No command has been provided")
@@ -686,12 +1299,14 @@ def do_execute():
                 stdout = base64.b64encode(stdout)
                 stderr = base64.b64encode(stderr)
     except Exception as ex:
-        state["status"] = Status.FAILED
-        state["description"] = "Error execute command"
+        with _STATE_LOCK:
+            state["status"] = Status.FAILED
+            state["description"] = "Error execute command"
         return json_exception(f"Error executing command: {ex}")
 
-    state["status"] = Status.RUNNING
-    state["description"] = ""
+    with _STATE_LOCK:
+        state["status"] = Status.RUNNING
+        state["description"] = ""
     return json_success("Successfully executed command", stdout=stdout, stderr=stderr)
 
 
@@ -727,10 +1342,11 @@ def background_subprocess(command_args, cwd, base64_encode, shell=False):
 
 def spawn(args, cwd, base64_encode, shell=False):
     """Kick off a subprocess in the background."""
-    proc = subprocess.Popen(args, cwd=cwd, shell=shell)
-    state["status"] = Status.RUNNING
-    state["description"] = ""
-    state["async_subprocess"] = proc
+    with _STATE_LOCK:
+        proc = subprocess.Popen(args, cwd=cwd, shell=shell)
+        state["status"] = Status.RUNNING
+        state["description"] = ""
+        state["async_subprocess"] = proc
     return json_success("Successfully spawned command", process_id=proc.pid)
 
 
@@ -750,24 +1366,28 @@ def do_execpy():
         request.form["filepath"],
     )
 
-    if async_exec and state["status"] == Status.RUNNING and state["async_subprocess"]:
-        return json_error(400, "Async process already running.")
     try:
         if async_exec:
-            return spawn(args, cwd, base64_encode)
+            with _STATE_LOCK:
+                if state["status"] == Status.RUNNING and state["async_subprocess"]:
+                    return json_error(400, "Async process already running.")
+                return spawn(args, cwd, base64_encode)
         exitcode, stdout, stderr = run_subprocess(args, cwd, base64_encode)
         if exitcode == 0:
-            state["status"] = Status.COMPLETE
-            state["description"] = ""
+            with _STATE_LOCK:
+                state["status"] = Status.COMPLETE
+                state["description"] = ""
             return json_success("Successfully executed command", stdout=stdout, stderr=stderr)
         # Process exited with non-zero result.
-        state["status"] = Status.FAILED
         message = "Error executing python command."
-        state["description"] = message
+        with _STATE_LOCK:
+            state["status"] = Status.FAILED
+            state["description"] = message
         return json_error(400, message, stdout=stdout, stderr=stderr, exitcode=exitcode)
     except Exception as ex:
-        state["status"] = Status.FAILED
-        state["description"] = "Error executing Python command"
+        with _STATE_LOCK:
+            state["status"] = Status.FAILED
+            state["description"] = "Error executing Python command"
         return json_exception(f"Error executing Python command: {ex}")
 
 
@@ -807,10 +1427,11 @@ def do_browser_ext():
 
 @app.route("/pinning")
 def do_pinning():
-    if "client_ip" in state:
-        return json_error(500, "Agent has already been pinned to an IP!")
+    with _STATE_LOCK:
+        if "client_ip" in state:
+            return json_error(500, "Agent has already been pinned to an IP!")
 
-    state["client_ip"] = request.client_ip
+        state["client_ip"] = request.client_ip
     return json_success("Successfully pinned Agent", client_ip=request.client_ip)
 
 
@@ -832,7 +1453,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if not args.verbose:
-        sys.stdout = StringIO()
-        sys.stderr = StringIO()
+        sys.stdout = ThreadSafeStringIO()
+        sys.stderr = ThreadSafeStringIO()
 
     app.run(host=args.host, port=args.port)

@@ -4,6 +4,7 @@
 
 import datetime
 import hashlib
+import inspect
 import logging
 import os
 import pkgutil
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import time
 import traceback
+from collections.abc import Mapping
 from pathlib import Path
 from threading import Thread
 from urllib.parse import urlencode
@@ -20,7 +22,7 @@ from urllib.request import urlopen
 
 from lib.api.process import Process
 from lib.common.abstracts import Auxiliary
-from lib.common.constants import PATHS
+from lib.common.constants import OPT_PROCDUMP, PATHS
 from lib.common.exceptions import CuckooError, CuckooPackageError
 from lib.common.results import upload_to_host
 from lib.core.config import Config
@@ -63,16 +65,36 @@ def dump_files():
     )
 
 
-def monitor_new_processes(parent_pid, interval=0.25):
+_DISABLED_OPTION_VALUES = ("0", "false", "no", "off")
+
+
+def _is_procdump_enabled(options):
+    """Check whether child process memory dumping is enabled."""
+    if not isinstance(options, Mapping):
+        return True
+    for key in (OPT_PROCDUMP, "procmemdump"):
+        if key in options and str(options[key]).strip().lower() in _DISABLED_OPTION_VALUES:
+            return False
+    return True
+
+
+def monitor_new_processes(parent_pid, interval=0.25, options=None):
     """Continuously monitor for new child processes."""
-    known_processes = set(get_all_child_processes(parent_pid))
+    do_procdump = _is_procdump_enabled(options)
+    root_pids = (parent_pid,) if isinstance(parent_pid, int) else tuple(parent_pid)
+    known_processes = set()
+    for root_pid in root_pids:
+        known_processes.update(get_all_child_processes(root_pid))
     while True:
-        current_processes = set(get_all_child_processes(parent_pid))
+        current_processes = set()
+        for root_pid in root_pids:
+            current_processes.update(get_all_child_processes(root_pid))
         new_processes = current_processes - known_processes
 
         for pid in new_processes:
             log.info("New child process detected: %s", str(pid))
-            dump_memory(pid)
+            if do_procdump:
+                dump_memory(pid)
             add_pids(pid)  # Add the new process to PROCESS_LIST
 
         known_processes.update(new_processes)
@@ -292,10 +314,12 @@ class Analyzer:
         # Start analysis package. If for any reason, the execution of the
         # analysis package fails, we have to abort the analysis.
         try:
-            try:
-                pids = pack.start(self.target)
-            except TypeError:
-                pids = pack.start()
+            start_sig = inspect.signature(pack.start)
+            accepts_target = any(
+                p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
+                for p in start_sig.parameters.values()
+            )
+            pids = pack.start(self.target) if accepts_target else pack.start()
         except NotImplementedError:
             raise CuckooError(f'The package "{package_class}" doesn\'t contain a run function')
         except CuckooPackageError as e:
@@ -316,14 +340,18 @@ class Analyzer:
             log.info("No process IDs returned by the package, running for the full timeout")
             pid_check = False
 
+        # Start the monitoring thread before the analysis loop when at least one PID exists.
         if PROCESS_LIST:
-            PID = next(iter(PROCESS_LIST))
+            monitor_target = next(iter(PROCESS_LIST)) if len(PROCESS_LIST) == 1 else tuple(sorted(PROCESS_LIST))
+            monitor_thread = Thread(
+                target=monitor_new_processes,
+                args=(monitor_target,),
+                kwargs={"options": self.options},
+                daemon=True,
+            )
+            monitor_thread.start()
         else:
-            raise ValueError("No PID available to monitor.")
-
-        # Start the monitoring thread before the analysis loop
-        monitor_thread = Thread(target=monitor_new_processes, args=(PID,), daemon=True)
-        monitor_thread.start()
+            log.info("No PID available to monitor; skipping child process monitor thread")
 
         # Check in the options if the user toggled the timeout enforce. If so,
         # we need to override pid_check and disable process monitor.
@@ -332,11 +360,13 @@ class Analyzer:
             pid_check = False
 
         time_counter = 0
+        analysis_start = time.monotonic()
+        timeout_seconds = int(self.config.timeout)
         complete_folder = hashlib.md5(f"cape-{self.config.id}".encode()).hexdigest()
         complete_analysis_pattern = os.path.join(os.environ.get("TMP", "/tmp"), complete_folder)
         while True:
             time_counter += 1
-            if time_counter > int(self.config.timeout):
+            if time_counter > timeout_seconds or (time.monotonic() - analysis_start) >= timeout_seconds:
                 log.info("Analysis timeout hit, terminating analysis")
                 break
             if os.path.isdir(complete_analysis_pattern):

@@ -12,7 +12,8 @@ from lib.cuckoo.common.audit_utils import task_status_to_run_status, TestResultV
 from .audit_data import (TestSession, AvailableTest, TestRun,
                         TestObjectiveTemplate, TestObjectiveInstance,
                         test_template_association,
-                        TEST_COMPLETE, TEST_RUNNING, TEST_QUEUED)
+                        TEST_COMPLETE, TEST_RUNNING, TEST_QUEUED, TEST_UNQUEUED)
+from .task import Task
 
 log = logging.getLogger(__name__)
 
@@ -21,7 +22,7 @@ try:
     from sqlalchemy.orm import joinedload, selectinload, Session
 
 except ImportError:  # pragma: no cover
-    raise CuckooDependencyError("Unable to import sqlalchemy (install with `poetry install`)")
+    raise CuckooDependencyError("Unable to import sqlalchemy (install with `uv sync --locked --no-install-project --inexact`)")
 
 
 class AuditsMixIn:
@@ -56,12 +57,13 @@ class AuditsMixIn:
         Get the (oldest, newest) from the TestSession table for pagination
         Returns (None, None) if the table is empty.
         """
-        stmt = select(
-            func.min(TestSession.id),
-            func.max(TestSession.id)
-        )
-        result = self.session.execute(stmt).tuples().first()
-        return result if result else (None, None)
+        with self.session.begin():
+            stmt = select(
+                func.min(TestSession.id),
+                func.max(TestSession.id)
+            )
+            result = self.session.execute(stmt).tuples().first()
+            return result if result else (None, None)
 
     def get_test(self, availabletest_id: int, db_session: Session) -> Optional[AvailableTest]:
         stmt = select(AvailableTest).where(AvailableTest.id == availabletest_id)
@@ -99,17 +101,19 @@ class AuditsMixIn:
         """Count number of test sessions created
         @return: number of test sessions.
         """
-        stmt = select(func.count(TestSession.id))
-        return self.session.scalar(stmt)
+        with self.session.begin():
+            stmt = select(func.count(TestSession.id))
+            return self.session.scalar(stmt)
 
     def count_available_tests(self, active_only=True) -> int:
         """Count number of loaded and correctly parsed test cases
         @return: number of available tests.
         """
-        stmt = select(func.count(AvailableTest.id))
-        if active_only:
-            stmt = stmt.where(AvailableTest.is_active)
-        return self.session.scalar(stmt)
+        with self.session.begin():
+            stmt = select(func.count(AvailableTest.id))
+            if active_only:
+                stmt = stmt.where(AvailableTest.is_active)
+            return self.session.scalar(stmt)
 
     def _load_test(self, test: AvailableTest, db_session: Session):
         '''
@@ -199,8 +203,6 @@ class AuditsMixIn:
                         stats['added'] += 1
                     if load_result.get('updated', False):
                         stats['updated'] += 1
-            if stats['added'] > 0:
-                db_session.commit()
 
         test_count_after_add = self.count_available_tests()
         self.purge_unreferenced_tests(current_test_names)
@@ -248,10 +250,9 @@ class AuditsMixIn:
 
             # Pass 2: Delete Root nodes that meet the criteria
             db_session.execute(orphaned_tpl_stmt.where(TestObjectiveTemplate.parent_id.is_(None)))
-            db_session.commit()
 
-    def store_objective_results(self, run_id: int, results: dict):
-        with self.session.session_factory() as db_sess, db_sess.begin():
+    def store_objective_results(self, run_id: int, results: dict, db_session: Optional[Session] = None):
+        def _apply(db_sess: Session):
             # Fetch the run with its objectives and templates pre-loaded
             stmt = (
                 select(TestRun)
@@ -264,7 +265,7 @@ class AuditsMixIn:
             run = db_sess.execute(stmt).unique().scalar_one_or_none()
 
             if not run:
-                log.error("Run %d not found for result assignment",run_id)
+                log.error("Run %d not found for result assignment", run_id)
                 return
 
             # Helper to traverse the results dict and update instances
@@ -288,30 +289,32 @@ class AuditsMixIn:
 
             # Store the whole thing for posterity
             run.raw_results = results
-            log.info("Updated objective states for Run %d",run_id)
-            db_sess.commit()
+            log.info("Updated objective states for Run %d", run_id)
 
-    def evaluate_objective_results(self, test_run: TestRun):
-        log.info("Starting evaluation of test run #%d",test_run.id)
+        if db_session is not None:
+            _apply(db_session)
+            return
+
+        with self.session.session_factory() as db_sess, db_sess.begin():
+            _apply(db_sess)
+
+    def evaluate_objective_results(self, test_run: TestRun, db_session: Optional[Session] = None):
+        log.info("Starting evaluation of test run #%d", test_run.id)
         task_storage = os.path.join(CUCKOO_ROOT, "storage", "analyses", str(test_run.cape_task_id))
-        validator = TestResultValidator( test_run.test_definition.module_path, task_storage)
+        validator = TestResultValidator(test_run.test_definition.module_path, task_storage)
         results_dict = validator.evaluate()
-        self.store_objective_results(test_run.id, results_dict)
+        self.store_objective_results(test_run.id, results_dict, db_session=db_session)
 
     def update_audit_tasks_status(self, db_session: Session, audit_session: TestSession):
-        changed = False
         for run in audit_session.runs:
             if run.cape_task_id:
-                cape_task = self.view_task(run.cape_task_id)
+                cape_task = db_session.get(Task, run.cape_task_id)
                 if cape_task:
                     new_status = task_status_to_run_status(cape_task.status)
                     if run.status != new_status:
                         if run.status != TEST_COMPLETE and new_status == TEST_COMPLETE:
-                            self.evaluate_objective_results(run)
+                            self.evaluate_objective_results(run, db_session=db_session)
                         run.status = new_status
-                        changed = True
-        if changed:
-            db_session.commit()
 
     def get_test_session(self, session_id: int) -> Optional[TestSession]:
         with self.session.session_factory() as db_session, db_session.begin():
@@ -338,6 +341,7 @@ class AuditsMixIn:
             # do just-in-time refresh of test run statuses
             if test_session:
                 self.update_audit_tasks_status(db_session, test_session)
+                db_session.flush()
                 db_session.expunge_all()
                 return test_session
             return None
@@ -380,46 +384,37 @@ class AuditsMixIn:
                             shutil.rmtree(task_storage_dir)
 
             db_session.delete(session_obj)
-            db_session.commit()
             log.info("Deleted TestSession %d and all its objective results.",session_id)
         return True
 
     def create_session_from_tests(self, test_ids: list) -> int:
         with self.session.session_factory() as db_session, db_session.begin():
-            try:
-                # 1. Initialize the new Session
-                new_test_session = TestSession()
-                db_session.add(new_test_session)
+            # 1. Initialize the new Session
+            new_test_session = TestSession()
+            db_session.add(new_test_session)
 
-                # Flush so the DB generates an ID for new_session
-                # without committing the whole transaction yet
-                db_session.flush()
+            # Flush so the DB generates an ID for new_session
+            # without committing the whole transaction yet
+            db_session.flush()
 
-                # 2. Create a Run entry for every test ID provided
-                for t_id in test_ids:
-                    test_def = db_session.get(AvailableTest, int(t_id))
-                    run = TestRun(session_id=new_test_session.id, test_id=test_def.id)
+            # 2. Create a Run entry for every test ID provided
+            for t_id in test_ids:
+                test_def = db_session.get(AvailableTest, int(t_id))
+                run = TestRun(session_id=new_test_session.id, test_id=test_def.id)
 
-                    db_session.add(run)
-                    for template in test_def.objective_templates:
-                        def init_objective(obj_template):
-                            children = [init_objective(obj_child) for obj_child in obj_template.children]
-                            result = TestObjectiveInstance(run_id=run.id, template_id=obj_template.id,children=children, state="untested")
-                            return result
+                db_session.add(run)
+                for template in test_def.objective_templates:
+                    def init_objective(obj_template):
+                        children = [init_objective(obj_child) for obj_child in obj_template.children]
+                        result = TestObjectiveInstance(run_id=run.id, template_id=obj_template.id,children=children, state="untested")
+                        return result
 
-                        run.objectives.append(init_objective(template))
+                    run.objectives.append(init_objective(template))
 
-                db_session.commit()
-                # The session ID to return for the redirect
-                test_session_id = new_test_session.id
+            # The session ID to return for the redirect
+            test_session_id = new_test_session.id
 
-                return test_session_id
-            except Exception as e:
-                db_session.rollback()
-                log.error("Failed to create test session: %s",str(e))
-                raise
-            finally:
-                db_session.close()
+            return test_session_id
 
     def get_audit_session_test(self, session_id: int, testrun_id: int) -> Optional[TestRun]:
         stmt = (
@@ -441,10 +436,10 @@ class AuditsMixIn:
 
     def set_audit_run_status(self, session_id: int, testrun_id: int, new_status: String) -> None:
         with self.session.session_factory() as db_sess, db_sess.begin():
-            run = self.get_audit_session_test(session_id, testrun_id)
+            stmt = select(TestRun).where(TestRun.id == testrun_id, TestRun.session_id == session_id)
+            run = db_sess.scalar(stmt)
             if run:
                 run.status = new_status
-                db_sess.commit()
 
     def assign_cape_task_to_testrun(self, run_id: int, cape_task_id: int) -> bool:
         """
@@ -457,11 +452,27 @@ class AuditsMixIn:
             if run:
                 run.cape_task_id = cape_task_id
                 run.status = TEST_QUEUED
-                db_sess.commit()
                 log.info("TestRun %d successfully linked to CAPE Task %d",run_id,cape_task_id)
                 return True
             else:
                 log.error("Failed to link task and task ID: TestRun %d not found.",run_id)
+                return False
+
+    def unassign_cape_task_from_testrun(self, run_id: int) -> bool:
+        """
+        Clears the linked CAPE task ID from a TestRun and resets its status to unqueued.
+        """
+        with self.session.session_factory() as db_sess, db_sess.begin():
+            stmt = select(TestRun).where(TestRun.id == run_id)
+            run = db_sess.execute(stmt).unique().scalar_one_or_none()
+
+            if run:
+                run.cape_task_id = None
+                run.status = TEST_UNQUEUED
+                log.info("TestRun %d unqueued and unlinked from CAPE task", run_id)
+                return True
+            else:
+                log.error("Failed to unqueue TestRun %d: not found.", run_id)
                 return False
 
     def queue_audit_test(self, session_id, testrun_id, user_id=0):

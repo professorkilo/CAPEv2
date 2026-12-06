@@ -116,6 +116,10 @@ ipwhitelist = yes
 ipwhitelist_file = extra/whitelist_ips.txt
 network_passlist = no
 network_passlist_file = extra/whitelist_network.txt
+# Enable extraction of decrypted HTTP/SMTP files to unified storage (symlinked in the analysis network folder)
+extract_files = yes
+# Maximum time, in seconds, a single tshark pass over the pcap may take
+tshark_timeout = 600
 
 # Requires geoip2 and maxmind database
 country_lookup = no
@@ -147,22 +151,35 @@ on_demand = no
 nullterminated_only = no
 minchars = 5
 
+[static_shellcode_check]
+enabled = no
+on_demand = no
+cape_payloads = yes
+submitted_shellcode = yes
+shellcode_depth = 262144
+# Identified shellcode frameworks only (Donut, sRDI, pe2shc etc.)
+framework_detections = yes
+# Payloads are recovered statically (Donut, sRDI etc. or shellcode decoded from an encoder or decoder loop)
+extract_payloads = yes
+
 # Community
 [trid]
 # Specify the path to the trid binary to use for static analysis.
 enabled = no
 identifier = data/trid/trid
 definitions = data/trid/triddefs.trd
+timeout = 30
 
 [die]
 # Detect it Easy
 enabled = no
 binary = /usr/bin/diec
+timeout = 30
 
 [magika]
 # Google Magika - deep-learning content type identification.
 # https://github.com/google/magika
-# Install: poetry run pip install -U magika
+# Install: uv pip install -U magika
 # Main benfit is classification of text file types i.e. PowerShell, ini files etc.
 enabled = no
 # Optional path to a custom/pinned model directory. Empty = use the model
@@ -292,7 +309,7 @@ hashmethod = ahash
 # Mac - brew install graphviz
 # Ubuntu - sudo apt-get install graphviz
 # Arch - sudo pacman -S graphviz+
-# sudo poetry run pip install networkx>=2.1 graphviz>=0.8.4 pydot>=1.2.4
+# sudo -u cape uv pip install networkx>=2.1 graphviz>=0.8.4 pydot>=1.2.4
 enabled = yes
 on_demand = yes
 
@@ -304,7 +321,7 @@ ja3_path = data/ja3/ja3fingerprint.json
 [maliciousmacrobot]
 # https://maliciousmacrobot.readthedocs.io
 # Install mmbot
-#   sudo poetry run pip install mmbot
+#   sudo -u cape uv pip install mmbot
 # Create/Set required paths
 # Populate benign_path and malicious_path with appropriate macro maldocs (try the tests/samples in the github)
 #   https://github.com/egaus/MaliciousMacroBot/tree/master/tests/samples
@@ -321,7 +338,7 @@ model_path = /opt/cuckoo/data/mmbot/model
 
 # Community
 [xlsdeobf]
-# poetry run pip install git+https://github.com/DissectMalware/XLMMacroDeobfuscator.git
+# uv pip install git+https://github.com/DissectMalware/XLMMacroDeobfuscator.git
 enabled = no
 on_demand = no
 
@@ -374,10 +391,6 @@ enabled = no
 [polarproxy]
 # Enable when using the PolarProxy option during analysis. This will merge the tls.pcap containing
 # plain-text TLS streams into the task PCAP.
-enabled = no
-
-# Code-similarity engine(s). See conf/integrations.conf [similarity].
-[similarity]
 enabled = no
 
 # Threat-intelligence enrichment. Engine and API settings live in

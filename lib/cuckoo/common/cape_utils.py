@@ -8,6 +8,7 @@ from pathlib import Path
 
 from lib.cuckoo.common.config import Config
 from lib.cuckoo.common.constants import CUCKOO_ROOT
+from lib.cuckoo.common.hooks import apply_es_filter
 from lib.cuckoo.common.objects import File
 from lib.cuckoo.common.path_utils import path_read_file
 
@@ -54,7 +55,7 @@ try:
 
     HAVE_PEFILE = True
 except ImportError:
-    print("Missed pefile library. Install it with: poetry install")
+    print("Missed pefile library. Install it with: uv sync --locked --no-install-project --inexact")
     HAVE_PEFILE = False
 
 if process_cfg.mwcp.enabled and HAS_MWCP:
@@ -86,7 +87,7 @@ if process_cfg.malduck.enabled:
         # del tmp_modules
         assert "test_malduck" in malduck_modules_names
     except ImportError:
-        log.info("Missed MalDuck -> pip3 install git+https://github.com/CERT-Polska/malduck/")
+        log.info("Missed MalDuck -> uv pip install git+https://github.com/CERT-Polska/malduck/")
 """
 
 if process_cfg.CAPE_extractors.enabled:
@@ -103,7 +104,7 @@ if process_cfg.CAPE_extractors.enabled:
     if cape_malware_parsers:
         HAVE_CAPE_EXTRACTORS = True
     if "test cape" not in cape_malware_parsers:
-        log.info("Missed cape-parsers! Run: poetry install")
+        log.info("Missed cape-parsers! Run: uv sync --locked --no-install-project --inexact")
 
 
 suppress_parsing_list = ["Cerber", "Emotet_Payload", "Ursnif", "QakBot"]
@@ -221,7 +222,7 @@ def static_config_parsers(cape_name: str, file_path: str, file_data: bytes) -> d
                     cape_config.setdefault(cape_name, {}).update({key: [value]})
                 parser_loaded = True
         except Exception as e:
-            log.exception("CAPE: parsing error on %s with %s: %s", file_path, cape_name, e)
+            log.error("CAPE: parsing error on %s with %s: %s", file_path, cape_name, e)
 
     # DC3-MWCP
     if HAS_MWCP and not parser_loaded and cape_name and cape_name in mwcp_decoders:
@@ -287,7 +288,7 @@ def static_config_parsers(cape_name: str, file_path: str, file_data: bytes) -> d
             if "rules" in str(e):
                 log.warning("You probably need to compile yara-python with dotnet support")
             else:
-                log.exception(e)
+                log.error(e)
                 log.warning(
                     "malwareconfig parsing error for %s with %s: %s, you should submit issue/fix to https://github.com/kevthehermit/RATDecoders/",
                     file_path,
@@ -320,12 +321,7 @@ def static_config_parsers(cape_name: str, file_path: str, file_data: bytes) -> d
     return cape_config
 
 
-# Shared, single-source-of-truth scope builders (avoid drift with web_utils).
-from lib.cuckoo.common.tenancy_optional import viewer_scope_match as _config_lookup_scope  # noqa: E402
-from lib.cuckoo.common.tenancy_optional import viewer_scope_es_filter as _config_lookup_es_filter  # noqa: E402
-
-
-def static_config_lookup(file_path: str, sha256: str = False, viewer=None) -> dict:
+def static_config_lookup(file_path: str, sha256: str = False) -> dict:
     """
     Look up static configuration information for a given file based on its SHA-256 hash.
 
@@ -335,10 +331,6 @@ def static_config_lookup(file_path: str, sha256: str = False, viewer=None) -> di
     Args:
         file_path (str): The path to the file for which to look up configuration information.
         sha256 (str, optional): The SHA-256 hash of the file. If not provided, it will be calculated.
-        viewer: optional tenancy Viewer — when set, the dedup lookup is restricted
-            to the submitter's entitled analyses so it can't return ANOTHER
-            tenant's task id / "config exists" inference for a known hash. No-op
-            for break-glass / MT-disabled.
 
     Returns:
         dict or None: A dictionary containing the configuration information if found, otherwise None.
@@ -347,33 +339,18 @@ def static_config_lookup(file_path: str, sha256: str = False, viewer=None) -> di
         with open(file_path, "rb") as f:
             sha256 = hashlib.sha256(f.read()).hexdigest()
 
-    _scope = _config_lookup_scope(viewer)
     if repconf.mongodb.enabled:
-        _q = {"target.file.sha256": sha256}
-        if _scope:
-            _q = {"$and": [_q, _scope]}
         document_dict = mongo_find_one(
-            "analysis", _q, {"CAPE.configs": 1, "info.id": 1, "_id": 0}, sort=[("_id", -1)]
+            "analysis", {"target.file.sha256": sha256}, {"CAPE.configs": 1, "info.id": 1, "_id": 0}, sort=[("_id", -1)]
         )
     elif repconf.elasticsearchdb.enabled:
-        _esf = _config_lookup_es_filter(viewer)
-        if _esf:
-            # MT on: scope-restricted, exact-hash term query; None on no hits.
-            _esbody = {
-                "query": {"bool": {"must": [{"term": {"target.file.sha256": sha256}}], "filter": [_esf]}},
-                "_source": ["CAPE.configs", "info.id"],
-                "sort": {"_id": {"order": "desc"}},
-            }
-            _hits = es.search(index=get_analysis_index(), body=_esbody)["hits"]["hits"]
-            document_dict = _hits[0]["_source"] if _hits else None
-        else:
-            # MT off / break-glass: behave byte-for-byte like upstream base.
-            document_dict = es.search(
-                index=get_analysis_index(),
-                body={"query": {"match": {"target.file.sha256": sha256}}},
-                _source=["CAPE.configs", "info.id"],
-                sort={"_id": {"order": "desc"}},
-            )["hits"]["hits"][0]["_source"]
+        hits = es.search(
+            index=get_analysis_index(),
+            body=apply_es_filter({"query": {"match": {"target.file.sha256": sha256}}}),
+            _source=["CAPE.configs", "info.id"],
+            sort={"_id": {"order": "desc"}},
+        )["hits"]["hits"]
+        document_dict = hits[0]["_source"] if hits else None
     else:
         document_dict = None
 
@@ -445,3 +422,38 @@ def cape_name_from_yara(details: dict, pid: int, results: dict) -> str:
             if name not in results["detections2pid"][str(pid)]:
                 results["detections2pid"][str(pid)].append(name)
             return name
+
+
+def sort_dumps_by_detection(files: Iterable[Mapping]) -> list:
+    """Sort dumped or dropped file entries so items with detections appear first, then by size descending."""
+    if not isinstance(files, Iterable) or isinstance(files, (str, bytes, Mapping)):
+        return files
+
+    def _item_signals(entry: Mapping):
+        vt = entry.get("virustotal")
+        vt_positives = bool(vt.get("positives")) if isinstance(vt, Mapping) else False
+        return (
+            bool(entry.get("cape_yara")),
+            bool(entry.get("yara")),
+            bool(entry.get("clamav")),
+            vt_positives,
+            bool(entry.get("flare_capa")),
+        )
+
+    def _sort_key(item):
+        if not isinstance(item, Mapping):
+            return (False, False, False, False, False, 0)
+        signals = _item_signals(item)
+        extracted_pes = item.get("extracted_pe")
+        if isinstance(extracted_pes, Iterable) and not isinstance(extracted_pes, (str, bytes, Mapping)):
+            for pe in extracted_pes:
+                if isinstance(pe, Mapping):
+                    signals = tuple(a or b for a, b in zip(signals, _item_signals(pe)))
+        try:
+            size = int(item.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        return (*signals, size)
+
+    return sorted(files, key=_sort_key, reverse=True)
+

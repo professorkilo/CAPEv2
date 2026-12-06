@@ -119,6 +119,7 @@ WM_CLOSE = 0x00000010
 BM_CLICK = 0x000000F5
 
 SHARD_PATHA = 0x00000002
+SHARD_PATHW = 0x00000003
 
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
@@ -152,6 +153,18 @@ BM_GETCHECK = 0x000000F0
 BST_UNCHECKED = 0x0000
 BST_CHECKED = 0x0001
 BST_INDETERMINATE = 0x0002
+# Window / button styles
+GWL_STYLE = -16
+BS_CHECKBOX = 0x00000002
+BS_AUTOCHECKBOX = 0x00000003
+BS_RADIOBUTTON = 0x00000004
+BS_3STATE = 0x00000005
+BS_AUTO3STATE = 0x00000006
+BS_GROUPBOX = 0x00000007
+BS_AUTORADIOBUTTON = 0x00000009
+BS_TYPEMASK = 0x0000000F
+# SendMessageTimeout flags
+SMTO_ABORTIFHUNG = 0x0002
 
 # Process cannot access the file because it is being used by another process.
 ERROR_SHARING_VIOLATION = 0x00000020
@@ -159,6 +172,12 @@ ERROR_SHARING_VIOLATION = 0x00000020
 PROCESS_CREATE_PROCESS = 0x0080
 TOKEN_ADJUST_PRIVILEGES = 0x0020
 TOKEN_QUERY = 0x0008
+TOKEN_ASSIGN_PRIMARY = 0x0001
+TOKEN_DUPLICATE = 0x0002
+MAXIMUM_ALLOWED = 0x02000000
+SECURITY_IMPERSONATION = 2  # SECURITY_IMPERSONATION_LEVEL.SecurityImpersonation
+TOKEN_TYPE_PRIMARY = 1  # TOKEN_TYPE.TokenPrimary
+TOKEN_ELEVATION_CLASS = 20  # TOKEN_INFORMATION_CLASS.TokenElevation
 PROC_THREAD_ATTRIBUTE_PARENT_PROCESS = 0x00020000
 ERROR_INSUFFICIENT_BUFFER = 122
 ERROR_NOT_ALL_ASSIGNED = 1300
@@ -202,7 +221,7 @@ class PROCESSENTRY32(Structure):
         ("dwSize", DWORD),
         ("cntUsage", DWORD),
         ("th32ProcessID", DWORD),
-        ("th32DefaultHeapID", DWORD),
+        ("th32DefaultHeapID", ULONG_PTR),
         ("th32ModuleID", DWORD),
         ("cntThreads", DWORD),
         ("th32ParentProcessID", DWORD),
@@ -265,7 +284,7 @@ class SYSTEM_INFO(Structure):
         ("dwPageSize", DWORD),
         ("lpMinimumApplicationAddress", LPVOID),
         ("lpMaximumApplicationAddress", LPVOID),
-        ("dwActiveProcessorMask", DWORD),
+        ("dwActiveProcessorMask", ULONG_PTR),
         ("dwNumberOfProcessors", DWORD),
         ("dwProcessorType", DWORD),
         ("dwAllocationGranularity", DWORD),
@@ -375,3 +394,126 @@ class STARTUPINFOEXW(Structure):
         ("StartupInfo", STARTUPINFOW),
         ("lpAttributeList", LPVOID),
     ]
+
+
+# Explicit Win32 argtypes/restype declarations for 64-bit Python HANDLE/pointer safety.
+KERNEL32.CloseHandle.argtypes = [HANDLE]
+KERNEL32.CloseHandle.restype = BOOL
+KERNEL32.GetCurrentProcess.argtypes = []
+KERNEL32.GetCurrentProcess.restype = HANDLE
+KERNEL32.GetLastError.argtypes = []
+KERNEL32.GetLastError.restype = DWORD
+KERNEL32.OpenProcess.argtypes = [DWORD, BOOL, DWORD]
+KERNEL32.OpenProcess.restype = HANDLE
+KERNEL32.OpenThread.argtypes = [DWORD, BOOL, DWORD]
+KERNEL32.OpenThread.restype = HANDLE
+KERNEL32.GetExitCodeProcess.argtypes = [HANDLE, LPVOID]
+KERNEL32.GetExitCodeProcess.restype = BOOL
+KERNEL32.GetProcessTimes.argtypes = [HANDLE, LPVOID, LPVOID, LPVOID, LPVOID]
+KERNEL32.GetProcessTimes.restype = BOOL
+KERNEL32.TerminateProcess.argtypes = [HANDLE, DWORD]
+KERNEL32.TerminateProcess.restype = BOOL
+KERNEL32.IsWow64Process.argtypes = [HANDLE, LPVOID]
+KERNEL32.IsWow64Process.restype = BOOL
+KERNEL32.WaitForSingleObject.argtypes = [HANDLE, DWORD]
+KERNEL32.WaitForSingleObject.restype = DWORD
+KERNEL32.ResumeThread.argtypes = [HANDLE]
+KERNEL32.ResumeThread.restype = DWORD
+KERNEL32.SetEvent.argtypes = [HANDLE]
+KERNEL32.SetEvent.restype = BOOL
+KERNEL32.OpenEventA.argtypes = [DWORD, BOOL, LPVOID]
+KERNEL32.OpenEventA.restype = HANDLE
+KERNEL32.OpenEventW.argtypes = [DWORD, BOOL, PWSTR]
+KERNEL32.OpenEventW.restype = HANDLE
+KERNEL32.CreateEventA.argtypes = [LPVOID, BOOL, BOOL, LPVOID]
+KERNEL32.CreateEventA.restype = HANDLE
+KERNEL32.CreateEventW.argtypes = [LPVOID, BOOL, BOOL, PWSTR]
+KERNEL32.CreateEventW.restype = HANDLE
+KERNEL32.CreateMutexA.argtypes = [LPVOID, BOOL, LPVOID]
+KERNEL32.CreateMutexA.restype = HANDLE
+KERNEL32.CreateMutexW.argtypes = [LPVOID, BOOL, PWSTR]
+KERNEL32.CreateMutexW.restype = HANDLE
+KERNEL32.CreateNamedPipeA.argtypes = [LPVOID, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, LPVOID]
+KERNEL32.CreateNamedPipeA.restype = HANDLE
+KERNEL32.CreateNamedPipeW.argtypes = [PWSTR, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, LPVOID]
+KERNEL32.CreateNamedPipeW.restype = HANDLE
+KERNEL32.ConnectNamedPipe.argtypes = [HANDLE, LPVOID]
+KERNEL32.ConnectNamedPipe.restype = BOOL
+KERNEL32.DisconnectNamedPipe.argtypes = [HANDLE]
+KERNEL32.DisconnectNamedPipe.restype = BOOL
+KERNEL32.ReadFile.argtypes = [HANDLE, LPVOID, DWORD, LPVOID, LPVOID]
+KERNEL32.ReadFile.restype = BOOL
+KERNEL32.WriteFile.argtypes = [HANDLE, LPVOID, DWORD, LPVOID, LPVOID]
+KERNEL32.WriteFile.restype = BOOL
+KERNEL32.TransactNamedPipe.argtypes = [HANDLE, LPVOID, DWORD, LPVOID, DWORD, LPVOID, LPVOID]
+KERNEL32.TransactNamedPipe.restype = BOOL
+KERNEL32.CreateFileA.argtypes = [LPVOID, DWORD, DWORD, LPVOID, DWORD, DWORD, HANDLE]
+KERNEL32.CreateFileA.restype = HANDLE
+KERNEL32.CreateFileW.argtypes = [PWSTR, DWORD, DWORD, LPVOID, DWORD, DWORD, HANDLE]
+KERNEL32.CreateFileW.restype = HANDLE
+KERNEL32.CreateToolhelp32Snapshot.argtypes = [DWORD, DWORD]
+KERNEL32.CreateToolhelp32Snapshot.restype = HANDLE
+KERNEL32.Process32First.argtypes = [HANDLE, LPVOID]
+KERNEL32.Process32First.restype = BOOL
+KERNEL32.Process32Next.argtypes = [HANDLE, LPVOID]
+KERNEL32.Process32Next.restype = BOOL
+KERNEL32.DeviceIoControl.argtypes = [HANDLE, DWORD, LPVOID, DWORD, LPVOID, DWORD, LPVOID, LPVOID]
+KERNEL32.DeviceIoControl.restype = BOOL
+KERNEL32.Sleep.argtypes = [DWORD]
+KERNEL32.Sleep.restype = None
+KERNEL32.SetLocalTime.argtypes = [LPVOID]
+KERNEL32.SetLocalTime.restype = BOOL
+KERNEL32.GetSystemInfo.argtypes = [LPVOID]
+KERNEL32.GetSystemInfo.restype = None
+KERNEL32.GlobalMemoryStatusEx.argtypes = [LPVOID]
+KERNEL32.GlobalMemoryStatusEx.restype = BOOL
+KERNEL32.QueryDosDeviceA.argtypes = [LPVOID, LPVOID, DWORD]
+KERNEL32.QueryDosDeviceA.restype = DWORD
+if hasattr(KERNEL32, "Wow64DisableWow64FsRedirection"):
+    KERNEL32.Wow64DisableWow64FsRedirection.argtypes = [POINTER(HANDLE)]
+    KERNEL32.Wow64DisableWow64FsRedirection.restype = BOOL
+if hasattr(KERNEL32, "Wow64RevertWow64FsRedirection"):
+    KERNEL32.Wow64RevertWow64FsRedirection.argtypes = [HANDLE]
+    KERNEL32.Wow64RevertWow64FsRedirection.restype = BOOL
+
+ADVAPI32.OpenSCManagerA.argtypes = [LPVOID, LPVOID, DWORD]
+ADVAPI32.OpenSCManagerA.restype = HANDLE
+ADVAPI32.OpenServiceA.argtypes = [HANDLE, LPVOID, DWORD]
+ADVAPI32.OpenServiceA.restype = HANDLE
+ADVAPI32.OpenServiceW.argtypes = [HANDLE, PWSTR, DWORD]
+ADVAPI32.OpenServiceW.restype = HANDLE
+ADVAPI32.CreateServiceA.argtypes = [
+    HANDLE, LPVOID, LPVOID, DWORD, DWORD, DWORD, DWORD, LPVOID, LPVOID, LPVOID, LPVOID, LPVOID, LPVOID
+]
+ADVAPI32.CreateServiceA.restype = HANDLE
+ADVAPI32.StartServiceA.argtypes = [HANDLE, DWORD, LPVOID]
+ADVAPI32.StartServiceA.restype = BOOL
+ADVAPI32.QueryServiceStatusEx.argtypes = [HANDLE, c_int, LPVOID, DWORD, LPVOID]
+ADVAPI32.QueryServiceStatusEx.restype = BOOL
+ADVAPI32.ControlService.argtypes = [HANDLE, DWORD, LPVOID]
+ADVAPI32.ControlService.restype = BOOL
+ADVAPI32.CloseServiceHandle.argtypes = [HANDLE]
+ADVAPI32.CloseServiceHandle.restype = BOOL
+ADVAPI32.InitializeSecurityDescriptor.argtypes = [LPVOID, DWORD]
+ADVAPI32.InitializeSecurityDescriptor.restype = BOOL
+ADVAPI32.SetSecurityDescriptorDacl.argtypes = [LPVOID, BOOL, LPVOID, BOOL]
+ADVAPI32.SetSecurityDescriptorDacl.restype = BOOL
+
+PSAPI.EnumProcesses.argtypes = [LPVOID, DWORD, LPVOID]
+PSAPI.EnumProcesses.restype = BOOL
+PSAPI.GetProcessImageFileNameA.argtypes = [HANDLE, LPVOID, DWORD]
+PSAPI.GetProcessImageFileNameA.restype = DWORD
+
+USER32.GetShellWindow.argtypes = []
+USER32.GetShellWindow.restype = HWND
+USER32.GetWindowThreadProcessId.argtypes = [HWND, LPVOID]
+USER32.GetWindowThreadProcessId.restype = DWORD
+
+SHELL32.IsUserAnAdmin.argtypes = []
+SHELL32.IsUserAnAdmin.restype = BOOL
+SHELL32.SHGetFolderPathW.argtypes = [HWND, c_int, HANDLE, DWORD, PWSTR]
+SHELL32.SHGetFolderPathW.restype = c_long
+SHELL32.SHGetKnownFolderPath.argtypes = [LPVOID, DWORD, HANDLE, POINTER(PWSTR)]
+SHELL32.SHGetKnownFolderPath.restype = c_long
+SHELL32.SHAddToRecentDocs.argtypes = [DWORD, LPVOID]
+SHELL32.SHAddToRecentDocs.restype = None

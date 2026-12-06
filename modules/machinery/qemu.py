@@ -8,7 +8,7 @@ import logging
 import os
 import os.path
 import subprocess
-import time
+from contextlib import suppress
 
 import magic
 
@@ -369,7 +369,7 @@ class QEMU(Machinery):
                 if vm_config.get("snapshot", False) and vm_config.get("image", False):
                     try:
                         snalshot_list = subprocess.check_output(
-                            [self.qemu_img, "snapshot", "-l", vm_config["image"]], universal_newlines=True
+                            [self.qemu_img, "snapshot", "-l", vm_config["image"]], text=True
                         )
                         if vm_config["snapshot"] not in snalshot_list:
                             log.error("Snapshot: %s doesn't exist for VM: %s", vm_config["snapshot"], vm_label)
@@ -403,7 +403,7 @@ class QEMU(Machinery):
             try:
                 proc = subprocess.Popen(
                     [self.qemu_img, "create", "-f", "qcow2", "-F", "qcow2", "-b", vm_options.image, snapshot_path],
-                    universal_newlines=True,
+                    text=True,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
@@ -452,7 +452,7 @@ class QEMU(Machinery):
 
         try:
             proc = subprocess.Popen(
-                final_cmdline, universal_newlines=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                final_cmdline, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
             )
             self.state[vm_info.name] = proc
         except OSError as e:
@@ -480,7 +480,6 @@ class QEMU(Machinery):
 
             proc = self.state.get(vm_info.name)
 
-            stop_me = 0
             log.debug("Freezing vm %s before shutdown", label)
             proc.stdin.write("stop\n")
 
@@ -490,29 +489,32 @@ class QEMU(Machinery):
             log.debug("Flushing snapshot commands to qemu.")
             proc.stdin.flush()
 
-            proc.wait()
-            log.debug("Shutdown done")
-
-            while proc.poll() is None:
-                if stop_me < cfg.timeouts.vm_state:
-                    stop_me += 1
-                else:
-                    log.debug("Stopping vm %s timed out, killing", label)
+            # proc.wait() used to be called with no timeout, so a wedged qemu hung the
+            # machinery thread forever and the escalation below it was unreachable.
+            try:
+                proc.wait(timeout=int(cfg.timeouts.vm_state))
+                log.debug("Shutdown done")
+            except subprocess.TimeoutExpired:
+                log.debug("Stopping vm %s timed out, forcing powerdown", label)
+                with suppress(BrokenPipeError, OSError):
                     proc.stdin.write("stop\n")
-
-                    log.debug("Force powerdown")
                     proc.stdin.write("system_powerdown\n")
-
-                    log.debug("Flushing snapshot commands to qemu.")
                     proc.stdin.flush()
-                    proc.wait(15)
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    log.debug("Powerdown of vm %s timed out, terminating qemu", label)
                     proc.terminate()
-
-                time.sleep(1)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        log.debug("qemu for vm %s ignored SIGTERM, killing", label)
+                        proc.kill()
+                        proc.wait()
         except Exception as e:
             raise CuckooMachineError(f"Shutdown failed : virtual machine {label}: {e}") from e
-
-        self.state[vm_info.name] = None
+        finally:
+            self.state[vm_info.name] = None
 
     def _status(self, name):
         """Gets current status of a vm.

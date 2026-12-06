@@ -12,6 +12,7 @@ import signal
 import socket
 import struct
 import tempfile
+import time
 from contextlib import suppress
 from threading import Lock, Thread
 
@@ -36,13 +37,19 @@ from lib.cuckoo.common.abstracts import ProtocolHandler
 # https://github.com/cuckoosandbox/cuckoo/blob/13cbe0d9e457be3673304533043e992ead1ea9b2/cuckoo/core/resultserver.py#L9
 from lib.cuckoo.common.config import Config
 from lib.cuckoo.common.constants import CUCKOO_ROOT
-from lib.cuckoo.common.exceptions import CuckooCriticalError, CuckooOperationalError
+from lib.cuckoo.common.exceptions import CuckooOperationalError, CuckooStartupError
 from lib.cuckoo.common.files import open_exclusive, open_inclusive
 from lib.cuckoo.common.path_utils import path_exists, path_get_filename
 
 # from lib.cuckoo.common.netlog import BsonParser
 from lib.cuckoo.common.utils import Singleton, create_folder, default_converter, load_categories
-from lib.cuckoo.core.log import task_log_start, task_log_stop, task_log_stop_force
+from lib.cuckoo.core.log import (
+    extract_main_task_id,
+    register_task_main_id,
+    task_log_start,
+    task_log_stop,
+    task_log_stop_force,
+)
 
 log = logging.getLogger(__name__)
 cfg = Config()
@@ -115,51 +122,14 @@ class Disconnect(Exception):
     pass
 
 
-def _format_task_label(task_id, main_task_id=None):
-    return f"{task_id} ({main_task_id})" if main_task_id else str(task_id)
-
-
-def _get_task_main_id(task):
-    main_task_id = getattr(task, "main_task_id", None)
-    if not main_task_id and hasattr(task, "get_attribute"):
-        main_task_id = task.get_attribute("main_task_id")
-    if main_task_id is None or isinstance(main_task_id, bool):
-        return None
-    try:
-        parsed = int(main_task_id)
-        return parsed if parsed > 0 else None
-    except (TypeError, ValueError):
-        return None
-
-
-def _resolve_handler_task_label(obj):
-    task_id = getattr(obj, "task_id", None)
-    main_task_id = getattr(obj, "main_task_id", None)
-    ctx = getattr(obj, "handler", None)
-    if not main_task_id and ctx is not None:
-        main_task_id = getattr(ctx, "main_task_id", None)
-    if main_task_id:
-        return _format_task_label(task_id, main_task_id)
-    label = getattr(obj, "task_label", None)
-    if label:
-        return label
-    if ctx is not None:
-        label = getattr(ctx, "task_label", None)
-        if label:
-            return label
-    return _format_task_label(task_id, None)
-
-
 class HandlerContext:
     """Holds context for protocol handlers.
     Can safely be cancelled from another thread, though in practice this will
     not occur often -- usually the connection between VM and the ResultServer
     will be reset during shutdown."""
 
-    def __init__(self, task_id, storagepath, sock, main_task_id=None):
+    def __init__(self, task_id, storagepath, sock):
         self.task_id = task_id
-        self.main_task_id = main_task_id
-        self.task_label = _format_task_label(task_id, main_task_id)
         self.command = None
 
         # The path where artifacts will be stored
@@ -192,7 +162,7 @@ class HandlerContext:
 
             if e.errno != errno.ECONNRESET:
                 raise
-            log.debug("Task #%s had %s for %s", _resolve_handler_task_label(self), e.strerror.lower(), self)
+            log.debug("Task #%s had %s for %s", self.task_id, e.strerror.lower(), self)
             return b""
         except Exception as e:
             print(e)
@@ -373,11 +343,10 @@ class FileUpload(ProtocolHandler):
     def handle(self):
         # Read until newline for file path, e.g.,
         # shots/0001.jpg or files/9498687557/libcurl-4.dll.bin
-        task_label = _resolve_handler_task_label(self)
         self.handler.sock.settimeout(30)
         dump_path = netlog_sanitize_fname(self.handler.read_newline())
         if cfg.cuckoo.machinery_screenshots and dump_path.startswith(b"shots/"):
-            log.debug("Task #%s: discarding screenshot; machinery screenshots enabled", task_label)
+            log.debug("Task #%s: discarding screenshot; machinery screenshots enabled", self.task_id)
             self.handler.discard()
             return
 
@@ -393,7 +362,7 @@ class FileUpload(ProtocolHandler):
             filepath, pids, ppids, metadata, category, duplicated = None, [], [], b"", b"", False
 
         rel_dump_path = dump_path.decode("utf-8", "replace")
-        log.debug("Task #%s: Uploading file %s", task_label, rel_dump_path)
+        log.debug("Task #%s: Uploading file %s", self.task_id, rel_dump_path)
 
         task_lock, sha256_map, path_map, seen_set = _get_task_file_state(self.task_id)
 
@@ -413,7 +382,7 @@ class FileUpload(ProtocolHandler):
             try:
                 return self.handler.copy_to_fd(self.fd, self.upload_max_size)
             except Exception as e:
-                log.debug("Task #%s: Failed to upload replaceable log %s due to '%s'", task_label, rel_dump_path, e)
+                log.debug("Task #%s: Failed to upload replaceable log %s due to '%s'", self.task_id, rel_dump_path, e)
             return
 
         # Stream to a temporary file in the target folder while computing SHA256
@@ -431,7 +400,7 @@ class FileUpload(ProtocolHandler):
         except Exception as e:
             log.debug(
                 "Task #%s: Failed to upload file %s due to '%s'",
-                task_label,
+                self.task_id,
                 rel_dump_path,
                 e,
             )
@@ -489,7 +458,7 @@ class FileUpload(ProtocolHandler):
                 final_rel_path = existing_same_hash_rel
                 log.debug(
                     "Task #%s: Deduplicated uploaded file %s (SHA256 %s matches %s)",
-                    task_label,
+                    self.task_id,
                     rel_dump_path,
                     new_sha256,
                     final_rel_path,
@@ -518,7 +487,7 @@ class FileUpload(ProtocolHandler):
                     final_rel_path = rel_dump_path
                     log.debug(
                         "Task #%s: Replaced 0-byte file %s with %d bytes (SHA256 %s)",
-                        task_label,
+                        self.task_id,
                         rel_dump_path,
                         new_size,
                         new_sha256,
@@ -539,7 +508,7 @@ class FileUpload(ProtocolHandler):
                         sha256_map[new_sha256] = rel_dump_path
                         log.info(
                             "Task #%s: Replaced memory dump %s (%d -> %d bytes, SHA256 %s)",
-                            task_label,
+                            self.task_id,
                             rel_dump_path,
                             existing_size,
                             new_size,
@@ -550,7 +519,7 @@ class FileUpload(ProtocolHandler):
                             os.unlink(tmp_path)
                         log.debug(
                             "Task #%s: Kept larger existing memory dump %s (%d bytes vs %d bytes)",
-                            task_label,
+                            self.task_id,
                             rel_dump_path,
                             existing_size,
                             new_size,
@@ -573,7 +542,7 @@ class FileUpload(ProtocolHandler):
                     final_rel_path = candidate_rel
                     log.info(
                         "Task #%s: Versioned colliding file %s -> %s (SHA256 %s)",
-                        task_label,
+                        self.task_id,
                         rel_dump_path,
                         final_rel_path,
                         new_sha256,
@@ -586,15 +555,14 @@ class LogHandler(ProtocolHandler):
     """The live analysis log. Can only be opened once in a single session."""
 
     def init(self):
-        task_label = _resolve_handler_task_label(self)
         self.logpath = os.path.join(self.handler.storagepath, "analysis.log")
         try:
             self.fd = open_exclusive(self.logpath)
         except OSError:
-            log.error("Task #%s: attempted to reopen live log analysis.log", task_label)
+            log.error("Task #%s: attempted to reopen live log analysis.log", self.task_id)
             return
 
-        log.debug("Task #%s: live log analysis.log initialized", task_label)
+        log.debug("Task #%s: live log analysis.log initialized", self.task_id)
 
     def handle(self):
         if self.fd:
@@ -635,9 +603,8 @@ class BsonStore(ProtocolHandler):
         self.fd = open(os.path.join(self.handler.storagepath, "logs", f"{self.version}.bson"), "wb")
 
     def parse_message(self, buffer):
-        task_label = _resolve_handler_task_label(self)
         if not HAVE_BSON:
-            log.debug("Task #%s is sending a BSON stream for pid %d", task_label, self.version)
+            log.debug("Task #%s is sending a BSON stream for pid %d", self.task_id, self.version)
             return
 
         while True:
@@ -700,8 +667,8 @@ class BsonStore(ProtocolHandler):
                     procname = path_get_filename(modulepath)
 
                     log.info(
-                        "Task #%s: Process %d (parent %d): %s, path %s",
-                        task_label,
+                        "Task #%d: Process %d (parent %d): %s, path %s",
+                        self.task_id,
                         self.version,
                         ppid,
                         procname,
@@ -768,30 +735,21 @@ class GeventResultServerWorker(gevent.server.StreamServer):
 
         # Store IP address to task_id mapping
         self.tasks = {}
-        self.main_task_ids = {}
 
         # Store running handlers for task_id
         self.handlers = {}
         self.log_start_count = 0
         self.log_stop_count = 0
         self.task_id = None
-        self.main_task_id = None
 
     def do_run(self):
         self.serve_forever()
 
     def add_task(self, task_id, ipaddr, main_task_id=None):
         with self.task_mgmt_lock:
-            old_task_id = self.tasks.get(ipaddr)
-            if old_task_id and old_task_id != task_id:
-                self.main_task_ids.pop(old_task_id, None)
             self.tasks[ipaddr] = task_id
-            if main_task_id:
-                self.main_task_ids[task_id] = main_task_id
-            else:
-                self.main_task_ids.pop(task_id, None)
-            task_label = _format_task_label(task_id, main_task_id)
-            log.debug("Task #%s: The associated machine IP is %s", task_label, ipaddr)
+            register_task_main_id(task_id, main_task_id)
+            log.debug("Task #%s: The associated machine IP is %s", task_id, ipaddr)
 
     def del_task(self, task_id, ipaddr, main_task_id=None):
         """Delete ResultServer state and abort pending RequestHandlers. Since
@@ -799,15 +757,15 @@ class GeventResultServerWorker(gevent.server.StreamServer):
         be considered a bug from the VM side, since all connections should
         have been closed after the analyzer signalled completion."""
         with self.task_mgmt_lock:
-            stored_main_task_id = self.main_task_ids.pop(task_id, None)
-            task_label = _format_task_label(task_id, main_task_id or stored_main_task_id)
+            if main_task_id is not None:
+                register_task_main_id(task_id, main_task_id)
             if self.tasks.pop(ipaddr, None) is None:
-                log.warning("ResultServer did not have a task with ID %s and IP %s", task_label, ipaddr)
+                log.warning("ResultServer did not have a task with ID %s and IP %s", task_id, ipaddr)
             else:
-                log.debug("Task #%s: Stopped tracking machine %s", task_label, ipaddr)
+                log.debug("Task #%s: Stopped tracking machine %s", task_id, ipaddr)
             ctxs = self.handlers.pop(task_id, set())
             for ctx in ctxs:
-                log.debug("Task #%s: Cancel %s", task_label, ctx)
+                log.debug("Task #%s: Cancel %s", task_id, ctx)
                 ctx.cancel()
             task_log_stop_force(task_id)
         _cleanup_task_file_state(task_id)
@@ -833,25 +791,22 @@ class GeventResultServerWorker(gevent.server.StreamServer):
             if not task_id:
                 log.warning("ResultServer did not have a task for IP %s", ipaddr)
                 return
-            main_task_id = self.main_task_ids.get(task_id)
 
-        task_label = _format_task_label(task_id, main_task_id)
         self.task_id = task_id
-        self.main_task_id = main_task_id
         self.storagepath = os.path.join(CUCKOO_ROOT, "storage", "analyses", str(task_id))
 
         # Create all missing folders for this analysis.
         self.create_folders()
 
-        ctx = HandlerContext(task_id, self.storagepath, sock, main_task_id=main_task_id)
-        task_log_start(task_id, main_task_id=main_task_id)
+        ctx = HandlerContext(task_id, self.storagepath, sock)
+        task_log_start(task_id)
         self.log_start_count += 1
         try:
             try:
-                log.debug("Task #%s: Negotiation started", task_label)
+                log.debug("Task #%s: Negotiation started", task_id)
                 protocol = self.negotiate_protocol(task_id, ctx)
             except EOFError:
-                log.debug("Task #%s: Negotiation failed on start", task_label)
+                log.debug("Task #%s: Negotiation failed on start", task_id)
                 return
 
             # Registering the context allows us to abort the handler by
@@ -862,8 +817,8 @@ class GeventResultServerWorker(gevent.server.StreamServer):
                 # protocol and a different task for that IP address may have
                 # been registered
                 if self.tasks.get(ipaddr) != task_id:
-                    log.warning("Task #%s for IP %s was cancelled during negotiation", task_label, ipaddr)
-                    log.debug("Task #%s: Negotiation failed inside task_mgmt_lock manager", task_label)
+                    log.warning("Task #%s for IP %s was cancelled during negotiation", task_id, ipaddr)
+                    log.debug("Task #%s: Negotiation failed inside task_mgmt_lock manager", task_id)
                     return
                 s = self.handlers.setdefault(task_id, set())
                 s.add(ctx)
@@ -871,9 +826,9 @@ class GeventResultServerWorker(gevent.server.StreamServer):
             try:
                 if protocol:
                     with protocol:
-                        log.debug("Task #%s: Negotiation succeeded", task_label)
+                        log.debug("Task #%s: Negotiation succeeded", task_id)
                         protocol.handle()
-                        log.debug("Task #%s: Negotiation succeeded handled", task_label)
+                        log.debug("Task #%s: Negotiation succeeded handled", task_id)
             except CuckooOperationalError as e:
                 log.exception(e)
             finally:
@@ -882,13 +837,13 @@ class GeventResultServerWorker(gevent.server.StreamServer):
                 ctx.cancel()
                 if ctx.buf:
                     # This is usually not a good sign
-                    log.warning("Task #%s with protocol %s has unprocessed data before getting disconnected", task_label, protocol)
+                    log.warning("Task #%s with protocol %s has unprocessed data before getting disconnected", task_id, protocol)
         finally:
-            log.debug("Task #%s: Negotiation finished", task_label)
+            log.debug("Task #%s: Negotiation finished", task_id)
             task_log_stop(task_id)
             self.log_stop_count += 1
 
-        log.debug("Task #%s: Connection closed. Start count %d, stop count %d", task_label, self.log_start_count, self.log_stop_count)
+        log.debug("Task #%s: Connection closed. Start count %d, stop count %d", task_id, self.log_start_count, self.log_stop_count)
 
     def negotiate_protocol(self, task_id, ctx):
         header = ctx.read_newline()
@@ -901,7 +856,7 @@ class GeventResultServerWorker(gevent.server.StreamServer):
         if not klass:
             log.warning(
                 "Task #%s: unknown netlog protocol requested (%s), terminating connection",
-                _resolve_handler_task_label(ctx),
+                task_id,
                 command,
             )
             return
@@ -922,22 +877,41 @@ class SingleVMResultServerWorker(GeventResultServerWorker):
         self._shared_task_id = shared_task_id
         self._shared_main_task_id = shared_main_task_id
         self._vm_ip = vm_ip
+        self._active_task_id = 0
+
+    def sync_active_task(self):
+        """Cancel and clean up previous task state when shared_task_id changes or resets."""
+        current = self._shared_task_id.value
+        prev = self._active_task_id
+        if prev and prev != current:
+            self._active_task_id = current
+            self.cancel_task(prev)
+        else:
+            self._active_task_id = current
+        return current
+
+    def watch_task_changes(self, interval=0.2):
+        """Background greenlet that runs cancel_task when parent calls clear_task()."""
+        import gevent
+
+        while True:
+            self.sync_active_task()
+            gevent.sleep(interval)
 
     def handle(self, sock, addr):
         """Override handle to use shared task_id instead of IP lookup."""
-        task_id = self._shared_task_id.value
+        task_id = self.sync_active_task()
         if not task_id:
             log.warning("Worker for %s has no active task, rejecting connection from %s", self._vm_ip, addr[0])
             return
         main_task_id = (self._shared_main_task_id.value if self._shared_main_task_id is not None else 0) or None
-        task_label = _format_task_label(task_id, main_task_id)
 
         self.task_id = task_id
-        self.main_task_id = main_task_id
         self.storagepath = os.path.join(CUCKOO_ROOT, "storage", "analyses", str(task_id))
         self.create_folders()
 
-        ctx = HandlerContext(task_id, self.storagepath, sock, main_task_id=main_task_id)
+        ctx = HandlerContext(task_id, self.storagepath, sock)
+        register_task_main_id(task_id, main_task_id)
         task_log_start(task_id, main_task_id=main_task_id)
         try:
             try:
@@ -950,7 +924,7 @@ class SingleVMResultServerWorker(GeventResultServerWorker):
             if self._shared_task_id.value != task_id:
                 log.warning(
                     "Task #%s for VM %s was cancelled during negotiation, new task is %s",
-                    task_label, self._vm_ip, self._shared_task_id.value or "none",
+                    task_id, self._vm_ip, self._shared_task_id.value or "none",
                 )
                 return
 
@@ -972,7 +946,7 @@ class SingleVMResultServerWorker(GeventResultServerWorker):
                     s.discard(ctx)
                 ctx.cancel()
                 if ctx.buf:
-                    log.warning("Task #%s with protocol %s has unprocessed data", task_label, protocol)
+                    log.warning("Task #%s with protocol %s has unprocessed data", task_id, protocol)
         finally:
             task_log_stop(task_id)
 
@@ -1017,6 +991,7 @@ class ResultServerWorkerProcess(_rs_spawn_ctx.Process):
         self._task_id = _rs_spawn_ctx.Value("i", 0)
         self._main_task_id = _rs_spawn_ctx.Value("i", 0)
         self._ready = _rs_spawn_ctx.Event()
+        self._failed = _rs_spawn_ctx.Event()
 
     def run(self):
         """Entry point for the worker process. Sets up a standalone
@@ -1036,17 +1011,36 @@ class ResultServerWorkerProcess(_rs_spawn_ctx.Process):
         try:
             sock.bind((self.listen_ip, self.port))
         except OSError as e:
+            with suppress(OSError):
+                sock.close()
+            self._failed.set()
             log.error("Worker for %s failed to bind on %s:%s: %s", self.ip, self.listen_ip, self.port, e)
             return
-        sock.listen(32)
+        try:
+            sock.listen(32)
+        except OSError as e:
+            with suppress(OSError):
+                sock.close()
+            self._failed.set()
+            log.error("Worker for %s failed to listen on %s:%s: %s", self.ip, self.listen_ip, self.port, e)
+            return
 
-        server = SingleVMResultServerWorker(
-            sock,
-            self._task_id,
-            self.ip,
-            shared_main_task_id=self._main_task_id,
-            spawn="default",
-        )
+        try:
+            server = SingleVMResultServerWorker(
+                sock,
+                self._task_id,
+                self.ip,
+                shared_main_task_id=self._main_task_id,
+                spawn="default",
+            )
+            gevent.spawn(server.watch_task_changes)
+        except Exception as e:
+            with suppress(OSError):
+                sock.close()
+            self._failed.set()
+            log.error("Worker for %s failed to initialize on %s:%s: %s", self.ip, self.listen_ip, self.port, e)
+            return
+
         self._ready.set()
         log.info("ResultServer worker for VM %s started on port %d (pid %d)", self.ip, self.port, os.getpid())
         server.serve_forever()
@@ -1055,7 +1049,24 @@ class ResultServerWorkerProcess(_rs_spawn_ctx.Process):
         """Register a task with this worker (called from parent process)."""
         self._main_task_id.value = int(main_task_id) if main_task_id else 0
         self._task_id.value = task_id
-        self._ready.wait(timeout=10)
+        deadline = time.monotonic() + 10.0
+        ready = False
+        while time.monotonic() < deadline:
+            if self._ready.wait(timeout=0.05):
+                ready = True
+                break
+            if self._failed.is_set() or not self.is_alive():
+                break
+        if not ready or self._failed.is_set() or not self.is_alive():
+            log.error(
+                "ResultServer worker for %s on %s:%s failed to become ready for task #%s",
+                self.ip,
+                self.listen_ip,
+                self.port,
+                task_id,
+            )
+            return False
+        return True
 
     def clear_task(self):
         """Clear the current task (called from parent process)."""
@@ -1067,6 +1078,38 @@ class ResultServerWorkerProcess(_rs_spawn_ctx.Process):
 
     def get_main_task_id(self):
         return self._main_task_id.value or None
+
+
+def _describe_port_holder(ip: str, port: int):
+    """Best-effort lookup of the process listening on ip:port for EADDRINUSE diagnostics."""
+    try:
+        import psutil
+
+        my_pid = os.getpid()
+        listen_status = getattr(psutil, "CONN_LISTEN", "LISTEN")
+        wildcard_ips = ("", "0.0.0.0", "::")
+        for conn in psutil.net_connections(kind="inet"):
+            if conn.status != listen_status or not conn.laddr:
+                continue
+            if conn.laddr.port != port:
+                continue
+            if ip not in wildcard_ips and conn.laddr.ip not in wildcard_ips and conn.laddr.ip != ip:
+                continue
+            pid = conn.pid
+            if not pid or pid == my_pid:
+                continue
+            try:
+                proc = psutil.Process(pid)
+                name = proc.name()
+                cmdline = " ".join(proc.cmdline()[:4])
+                if cmdline:
+                    return f"PID {pid} ({name}: {cmdline})"
+                return f"PID {pid} ({name})"
+            except Exception:
+                return f"PID {pid}"
+    except Exception:
+        return None
+    return None
 
 
 class ResultServer(metaclass=Singleton):
@@ -1083,6 +1126,8 @@ class ResultServer(metaclass=Singleton):
 
         self.multiworker = cfg.resultserver.get("multiworker", False)
         self.ip = cfg.resultserver.ip
+        self._sock = None
+        self.instance = None
 
         if self.multiworker:
             self.workers = {}  # ip -> ResultServerWorkerProcess
@@ -1096,46 +1141,85 @@ class ResultServer(metaclass=Singleton):
         ip = cfg.resultserver.ip
         port = cfg.resultserver.port
         pool_size = cfg.resultserver.pool_size
+        force_port = cfg.resultserver.get("force_port", True)
+        if force_port is None:
+            force_port = True
+        raw_retries = cfg.resultserver.get("bind_retries", 3)
+        bind_retries = max(0, int(3 if raw_retries is None else raw_retries))
+        raw_delay = cfg.resultserver.get("bind_retry_delay", 0.5)
+        bind_retry_delay = max(0.0, float(0.5 if raw_delay is None else raw_delay))
 
-        sock = gevent.socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        attempts = 0
+        while True:
+            sock = gevent.socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind((ip, port))
+                break
+            except OSError as e:
+                with suppress(OSError):
+                    sock.close()
 
-        try:
-            sock.bind((ip, port))
-        except (OSError, socket.error) as e:
-            if e.errno == errno.EADDRINUSE:
-                raise CuckooCriticalError(
-                    f"Cannot bind ResultServer on port {port} because it was in use, bailing"
-                    "This might happen because CAPE is already running in the background as cape.service"
-                    "sudo systemctl stop cape.service"
-                    "to stop the background service. You can also run the just use the background service without starting it again here in the terminal."
-                )
-            elif e.errno == errno.EADDRNOTAVAIL:
-                raise CuckooCriticalError(
-                    f"Unable to bind ResultServer on {ip}:{port} {e}. This "
-                    "usually happens when you start Cuckoo without "
-                    "bringing up the virtual interface associated with "
-                    "the ResultServer IP address. Please refer to "
-                    "https://cuckoo.sh/docs/faq/#troubles-problem "
-                    "for more information"
-                    "One more reason this might happen is if you don't correctly set the IP of the resultserver in cuckoo.conf."
-                    "Make sure the resultserver IP is set to the host IP"
-                )
-            else:
-                raise CuckooCriticalError(f"Unable to bind ResultServer on {ip}:{port} {e}")
+                if e.errno == errno.EADDRINUSE:
+                    if not force_port and 0 < port < 65535:
+                        log.warning(
+                            "ResultServer port %s:%d is already in use (force_port=no), trying port %d",
+                            ip,
+                            port,
+                            port + 1,
+                        )
+                        port += 1
+                        continue
+
+                    if attempts < bind_retries:
+                        attempts += 1
+                        log.warning(
+                            "ResultServer port %s:%d is in use, retrying (%d/%d) in %.1fs...",
+                            ip,
+                            port,
+                            attempts,
+                            bind_retries,
+                            bind_retry_delay,
+                        )
+                        time.sleep(bind_retry_delay)
+                        continue
+
+                    holder = _describe_port_holder(ip, port)
+                    holder_info = f"\nPort {ip}:{port} is currently held by {holder}." if holder else ""
+                    raise CuckooStartupError(
+                        f"Cannot bind ResultServer on {ip}:{port}: address already in use.{holder_info}\n"
+                        "This usually happens because CAPE is already running in the background as cape.service.\n"
+                        "Run 'sudo systemctl stop cape.service' to stop the background service, "
+                        "or use the running background service instead of starting another instance here."
+                    ) from None
+                elif e.errno == errno.EADDRNOTAVAIL:
+                    raise CuckooStartupError(
+                        f"Unable to bind ResultServer on {ip}:{port}: {e}.\n"
+                        "This usually happens when the virtual network interface for the ResultServer IP is not up, "
+                        "or when [resultserver] ip in conf/cuckoo.conf is not set to a valid host IP.\n"
+                        "See https://cuckoo.sh/docs/faq/#troubles-problem for more information."
+                    ) from None
+                else:
+                    raise CuckooStartupError(f"Unable to bind ResultServer on {ip}:{port}: {e}") from None
 
         # We allow user to specify port 0 to get a random port, report it back
         # here
         _, self.port = sock.getsockname()
-        sock.listen(128)
+        try:
+            sock.listen(128)
+        except OSError as e:
+            with suppress(OSError):
+                sock.close()
+            raise CuckooStartupError(f"Unable to listen on ResultServer {ip}:{self.port}: {e}") from None
 
+        self._sock = sock
         self.thread = Thread(target=self.create_server, args=(sock, pool_size))
         self.thread.daemon = True
         self.thread.start()
 
     def add_task(self, task, machine):
         """Register a task/machine with the ResultServer."""
-        main_task_id = _get_task_main_id(task)
+        main_task_id = extract_main_task_id(task)
         if self.multiworker:
             self._add_task_multiworker(task, machine, main_task_id=main_task_id)
         else:
@@ -1143,17 +1227,16 @@ class ResultServer(metaclass=Singleton):
 
     def del_task(self, task, machine):
         """Delete running task and cancel existing handlers."""
-        main_task_id = _get_task_main_id(task)
+        extract_main_task_id(task)
         if self.multiworker:
-            self._del_task_multiworker(task, machine, main_task_id=main_task_id)
+            self._del_task_multiworker(task, machine)
         else:
-            self.instance.del_task(task.id, machine.ip, main_task_id=main_task_id)
+            self.instance.del_task(task.id, machine.ip)
 
     def _add_task_multiworker(self, task, machine, main_task_id=None):
         """Start or reuse a worker process for this VM and register the task."""
         if main_task_id is None:
-            main_task_id = _get_task_main_id(task)
-        task_label = _format_task_label(task.id, main_task_id)
+            main_task_id = extract_main_task_id(task)
         worker = self.workers.get(machine.ip)
 
         # Spawn a new worker if none exists or the previous one died
@@ -1168,22 +1251,31 @@ class ResultServer(metaclass=Singleton):
             )
             worker.start()
             self.workers[machine.ip] = worker
-            log.debug("Task #%s: Started worker for %s on port %d", task_label, machine.ip, machine.resultserver_port)
+            log.debug("Task #%d: Started worker for %s on port %d", task.id, machine.ip, machine.resultserver_port)
 
-        worker.set_task(task.id, main_task_id=main_task_id)
-        log.debug("Task #%s: Registered with worker for %s", task_label, machine.ip)
+        if not worker.set_task(task.id, main_task_id=main_task_id):
+            self.workers.pop(machine.ip, None)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(timeout=5)
+                if worker.is_alive():
+                    worker.kill()
+                    worker.join(timeout=5)
+            with suppress(Exception):
+                worker.close()
+            raise CuckooOperationalError(
+                f"ResultServer worker for {machine.ip} on {self.ip}:{machine.resultserver_port} failed to start for task #{task.id}"
+            )
+        log.debug("Task #%d: Registered with worker for %s", task.id, machine.ip)
 
-    def _del_task_multiworker(self, task, machine, main_task_id=None):
+    def _del_task_multiworker(self, task, machine):
         """Clear task from worker. Worker stays alive for reuse."""
-        if main_task_id is None:
-            main_task_id = _get_task_main_id(task)
-        task_label = _format_task_label(task.id, main_task_id)
         worker = self.workers.get(machine.ip)
         if worker and worker.is_alive():
             worker.clear_task()
-            log.debug("Task #%s: Cleared from worker for %s", task_label, machine.ip)
+            log.debug("Task #%d: Cleared from worker for %s", task.id, machine.ip)
         else:
-            log.warning("Task #%s: No alive worker found for %s", task_label, machine.ip)
+            log.warning("Task #%d: No alive worker found for %s", task.id, machine.ip)
 
     def shutdown_workers(self):
         """Terminate all multiworker processes."""
@@ -1196,7 +1288,31 @@ class ResultServer(metaclass=Singleton):
                 worker.join(timeout=5)
                 if worker.is_alive():
                     worker.kill()
+                    worker.join(timeout=5)
         self.workers.clear()
+
+    def shutdown(self):
+        """Stop the ResultServer (legacy listener or multiworker processes)."""
+        if getattr(self, "multiworker", False):
+            self.shutdown_workers()
+            return
+        instance = getattr(self, "instance", None)
+        if instance is not None:
+            with suppress(Exception):
+                instance.stop(timeout=2)
+            self.instance = None
+        sock = getattr(self, "_sock", None)
+        if sock is not None:
+            with suppress(OSError):
+                sock.close()
+            self._sock = None
+
+    @classmethod
+    def shutdown_if_running(cls):
+        """Shut down the ResultServer singleton if it was instantiated."""
+        instance = Singleton._instances.pop(cls, None)
+        if instance is not None:
+            instance.shutdown()
 
     def create_server(self, sock, pool_size):
         if pool_size:

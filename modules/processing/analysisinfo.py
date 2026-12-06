@@ -2,38 +2,24 @@
 # This file is part of Cuckoo Sandbox - http://www.cuckoosandbox.org
 # See the file 'docs/LICENSE' for copying permission.
 
-import codecs
 import logging
 import time
 from contextlib import suppress
 from datetime import datetime
-from pathlib import Path
 
 from lib.cuckoo.common.abstracts import Processing
-from lib.cuckoo.common.constants import CUCKOO_ROOT, CUCKOO_VERSION
+from lib.cuckoo.common.constants import CUCKOO_VERSION
 from lib.cuckoo.common.exceptions import CuckooProcessingError
 from lib.cuckoo.common.path_utils import path_exists
-from lib.cuckoo.common.utils import get_options
+from lib.cuckoo.common.routing import normalize_task_route
+from lib.cuckoo.common.utils import get_options, get_running_commit
 from lib.cuckoo.core.database import Database
-
-# https://stackoverflow.com/questions/14989858/get-the-current-git-hash-in-a-python-script/68215738#68215738
 
 log = logging.getLogger(__name__)
 
 db = Database()
 
-
-def get_running_commit() -> str:
-    try:
-        git_folder = Path(CUCKOO_ROOT, ".git")
-        head_name = Path(git_folder, "HEAD").read_text().split("\n")[0].split(" ")[-1]
-        return Path(git_folder, head_name).read_text().replace("\n", "")
-    except Exception as e:
-        log.error("Error getting running commit hash: %s", str(e))
-        return "unknown"
-
-
-CAPE_CURRENT_COMMIT_HASH = get_running_commit()
+CAPE_CURRENT_COMMIT_HASH = get_running_commit() or "unknown"
 
 
 class AnalysisInfo(Processing):
@@ -43,7 +29,7 @@ class AnalysisInfo(Processing):
         """Test if the analysis had a timeout"""
         if path_exists(self.log_path):
             try:
-                with codecs.open(self.log_path, "rb", "utf-8") as f:
+                with open(self.log_path, "r", encoding="utf-8", newline="") as f:
                     analysis_log = f.read()
                 if "INFO: Analysis timeout hit, terminating analysis" in analysis_log:
                     return True
@@ -60,7 +46,7 @@ class AnalysisInfo(Processing):
             package = package["name"]
         if not package and path_exists(self.log_path):
             try:
-                with codecs.open(self.log_path, "rb", "utf-8") as f:
+                with open(self.log_path, "r", encoding="utf-8", newline="") as f:
                     analysis_log = f.read()
             except ValueError as e:
                 raise CuckooProcessingError(f"Error decoding {self.log_path}: {e}") from e
@@ -108,28 +94,17 @@ class AnalysisInfo(Processing):
             # Save.
             self.task["machine"] = machine
         parsed_options = get_options(self.task["options"])
+        attrs = self.task.get("attributes") if isinstance(self.task.get("attributes"), dict) else {}
         parent_sample_details = False
-        if attributes := self.task.get("attributes"):
-            parent_sample_details = attributes.get("parent_sample", False)
-        else:
+        if "parent_sample" in attrs:
+            parent_sample_details = attrs["parent_sample"]
+        elif "main_task_id" not in attrs:
             parent_sample_details = db.get_parent_sample_from_task(task_id=self.task["id"])
             if parent_sample_details:
                 parent_sample_details = parent_sample_details.to_dict()
-        # source_url lives on the GLOBALLY hash-deduped `samples` row (first registrant only -- not per-task,
-        # no owner/tenant column). Under multitenancy that first registrant may be ANOTHER tenant, so baking
-        # it into report.info leaks their provenance (an internal URL / a C2 they track) to every later
-        # submitter of the same hash -- on the HTML report tab AND in report.json. The apiv2 sample
-        # serializer already strips it (_strip_mt_sample_fields); this closes the report-doc surface at the
-        # source so neither reader sees it. Fail CLOSED (omit) if MT state can't be determined.
-        # Residual: showing a tenant its OWN source_url needs a per-task / tenant-qualified column -- tracked
-        # as a data-model follow-up (same class as the tenant-qualified `calls` key).
-        try:
-            from lib.cuckoo.common.tenancy import multitenancy_config
+        source_url = db.get_source_url(sample_id=self.task["sample_id"])
 
-            _mt_on = multitenancy_config().enabled
-        except Exception:
-            _mt_on = True
-        source_url = "" if _mt_on else db.get_source_url(sample_id=self.task["sample_id"])
+        reported_route = normalize_task_route(attrs.get("effective_route")) or normalize_task_route(self.task.get("route"))
 
         return {
             "version": CUCKOO_VERSION,
@@ -146,7 +121,7 @@ class AnalysisInfo(Processing):
             "parent_sample": parent_sample_details,
             "options": parsed_options,
             "source_url": source_url,
-            "route": self.task.get("route"),
+            "route": reported_route,
             "user_id": self.task.get("user_id"),
             "CAPE_current_commit": CAPE_CURRENT_COMMIT_HASH,
         }

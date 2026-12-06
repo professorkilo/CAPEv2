@@ -2,6 +2,8 @@
 # This file is part of Cuckoo Sandbox - http://www.cuckoosandbox.org
 # See the file 'docs/LICENSE' for copying permission.
 
+from __future__ import annotations
+
 ERRORS = {
     0: {"description": "The operation completed successfully", "name": "ERROR_SUCCESS"},
     1: {"description": "Incorrect function", "name": "ERROR_INVALID_FUNCTION"},
@@ -375,6 +377,14 @@ ERRORS = {
     402: {"description": "The process is already in background processing mode", "name": "ERROR_PROCESS_MODE_ALREADY_BACKGROUND"},
     403: {"description": "The process is not in background processing mode", "name": "ERROR_PROCESS_MODE_NOT_BACKGROUND"},
     487: {"description": "Attempt to access invalid address", "name": "ERROR_INVALID_ADDRESS"},
+    740: {
+        "description": "The requested operation requires elevation (UAC)",
+        "name": "ERROR_ELEVATION_REQUIRED",
+    },
+    1223: {
+        "description": "The operation was canceled by the user",
+        "name": "ERROR_CANCELLED",
+    },
 }
 
 
@@ -385,4 +395,34 @@ def get_error_string(error_code):
     """
     if error_code in ERRORS:
         return f"{ERRORS[error_code]['description']} ({ERRORS[error_code]['name']})"
+    try:
+        import ctypes
+
+        if hasattr(ctypes, "FormatError"):
+            formatted = ctypes.FormatError(error_code).strip()
+            if formatted:
+                return f"{formatted} (Error {error_code})"
+    except Exception:
+        pass
     return str(error_code)
+
+
+NTSTATUS_ERRORS: dict[int, str] = {
+    0xC0000005: "STATUS_ACCESS_VIOLATION",
+    0xC000001D: "STATUS_ILLEGAL_INSTRUCTION",
+    0xC0000022: "STATUS_ACCESS_DENIED",
+    0xC000007A: "STATUS_PROCEDURE_NOT_FOUND",
+    0xC000007B: "STATUS_INVALID_IMAGE_FORMAT",
+    0xC00000FD: "STATUS_STACK_OVERFLOW",
+    0xC0000135: "STATUS_DLL_NOT_FOUND",
+    0xC0000138: "STATUS_ORDINAL_NOT_FOUND",
+    0xC0000139: "STATUS_ENTRYPOINT_NOT_FOUND",
+    0xC0000142: "STATUS_DLL_INIT_FAILED",
+    0xC0000374: "STATUS_HEAP_CORRUPTION",
+    0xC0000409: "STATUS_STACK_BUFFER_OVERRUN",
+}
+
+
+def format_ntstatus(code: int) -> str | None:
+    """Return symbolic NTSTATUS name for an unsigned/signed 32-bit status code."""
+    return NTSTATUS_ERRORS.get(code & 0xFFFFFFFF)

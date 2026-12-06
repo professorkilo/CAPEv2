@@ -2,14 +2,19 @@
 # This file is part of Cuckoo Sandbox - http://www.cuckoosandbox.org
 # See the file 'docs/LICENSE' for copying permission.
 
+from __future__ import annotations
+
 import base64
 import contextlib
 import logging
+import ntpath
 import os
 import platform
 import random
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -17,6 +22,8 @@ from ctypes import (
     ArgumentError,
     Array,
     POINTER,
+    Structure,
+    addressof,
     byref,
     c_buffer,
     c_char,
@@ -30,7 +37,7 @@ from ctypes import (
     string_at,
     windll,
 )
-from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID, LPWSTR
+from ctypes.wintypes import BOOL, DWORD, FILETIME, HANDLE, LPCWSTR, LPVOID, LPWSTR
 from pathlib import Path
 from shutil import copy
 from typing import Tuple
@@ -50,7 +57,7 @@ from lib.common.constants import (
     TTD32_NAME,
     TTD64_NAME,
 )
-from lib.common.constants import OPT_CURDIR, OPT_EXECUTIONDIR
+from lib.common.constants import OPT_CURDIR, OPT_EXECUTIONDIR, OPT_EXPLORER_PARENT
 from lib.common.defines import (
     ADVAPI32,
     CREATE_NEW_CONSOLE,
@@ -63,6 +70,7 @@ from lib.common.defines import (
     KERNEL32,
     LUID,
     MAX_PATH,
+    MAXIMUM_ALLOWED,
     NTDLL,
     OPEN_EXISTING,
     PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
@@ -73,15 +81,23 @@ from lib.common.defines import (
     PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESSENTRY32,
     PSAPI,
+    SHELL32,
     SIZE_T,
-    STARTUPINFO,
+    SECURITY_IMPERSONATION,
     STARTUPINFOEXW,
+    STARTUPINFOW,
     STILL_ACTIVE,
     SYSTEM_INFO,
+    TOKEN_ASSIGN_PRIMARY,
+    TOKEN_DUPLICATE,
+    TOKEN_ELEVATION_CLASS,
     TOKEN_PRIVILEGES,
+    TOKEN_QUERY,
+    TOKEN_TYPE_PRIMARY,
     TH32CS_SNAPPROCESS,
     THREAD_ALL_ACCESS,
     UNICODE_STRING,
+    USHORT,
 )
 from lib.common.errors import get_error_string
 from lib.common.rand import random_string
@@ -102,6 +118,29 @@ IOCTL_CUCKOO_PATH = 0x22200C
 
 PATH_KERNEL_DRIVER = "\\\\.\\DriverSSDT"
 LOGSERVER_POOL = {}
+
+PROCESS_COMMAND_LINE_INFORMATION = 60
+STATUS_BUFFER_OVERFLOW = 0x80000005
+STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+STATUS_BUFFER_TOO_SMALL = 0xC0000023
+_COMMAND_LINE_RETRY_STATUSES = frozenset(
+    {
+        STATUS_BUFFER_OVERFLOW,
+        STATUS_INFO_LENGTH_MISMATCH,
+        STATUS_BUFFER_TOO_SMALL,
+    }
+)
+_MAX_COMMAND_LINE_BUFFER_SIZE = 0x100000
+
+
+class _UNICODE_STRING_PTR(Structure):
+    """UNICODE_STRING variant exposing Buffer as a raw pointer for length-bounded reads."""
+
+    _fields_ = [
+        ("Length", USHORT),
+        ("MaximumLength", USHORT),
+        ("Buffer", c_void_p),
+    ]
 
 log = logging.getLogger(__name__)
 
@@ -126,6 +165,10 @@ KERNEL32.DeleteProcThreadAttributeList.argtypes = [LPVOID]
 KERNEL32.DeleteProcThreadAttributeList.restype = None
 KERNEL32.GetCurrentProcess.argtypes = []
 KERNEL32.GetCurrentProcess.restype = HANDLE
+KERNEL32.GetExitCodeProcess.argtypes = [HANDLE, POINTER(c_ulong)]
+KERNEL32.GetExitCodeProcess.restype = BOOL
+KERNEL32.GetProcessTimes.argtypes = [HANDLE, POINTER(FILETIME), POINTER(FILETIME), POINTER(FILETIME), POINTER(FILETIME)]
+KERNEL32.GetProcessTimes.restype = BOOL
 KERNEL32.GetLastError.restype = DWORD
 KERNEL32.InitializeProcThreadAttributeList.argtypes = [LPVOID, DWORD, DWORD, POINTER(SIZE_T)]
 KERNEL32.InitializeProcThreadAttributeList.restype = BOOL
@@ -136,12 +179,33 @@ KERNEL32.OpenThread.argtypes = [DWORD, BOOL, DWORD]
 KERNEL32.UpdateProcThreadAttribute.argtypes = [LPVOID, DWORD, SIZE_T, LPVOID, SIZE_T, LPVOID, LPVOID]
 KERNEL32.UpdateProcThreadAttribute.restype = BOOL
 
+PSAPI.GetProcessImageFileNameA.argtypes = [HANDLE, c_void_p, DWORD]
+PSAPI.GetProcessImageFileNameA.restype = DWORD
+
 ADVAPI32.AdjustTokenPrivileges.argtypes = [HANDLE, BOOL, POINTER(TOKEN_PRIVILEGES), DWORD, LPVOID, POINTER(DWORD)]
 ADVAPI32.AdjustTokenPrivileges.restype = BOOL
 ADVAPI32.OpenProcessToken.argtypes = [HANDLE, DWORD, POINTER(HANDLE)]
 ADVAPI32.OpenProcessToken.restype = BOOL
 ADVAPI32.LookupPrivilegeValueW.argtypes = [LPCWSTR, LPCWSTR, POINTER(LUID)]
 ADVAPI32.LookupPrivilegeValueW.restype = BOOL
+ADVAPI32.DuplicateTokenEx.argtypes = [HANDLE, DWORD, LPVOID, c_int, c_int, POINTER(HANDLE)]
+ADVAPI32.DuplicateTokenEx.restype = BOOL
+ADVAPI32.CreateProcessAsUserW.argtypes = [
+    HANDLE,
+    LPCWSTR,
+    LPWSTR,
+    LPVOID,
+    LPVOID,
+    BOOL,
+    DWORD,
+    LPVOID,
+    LPCWSTR,
+    LPVOID,
+    POINTER(PROCESS_INFORMATION),
+]
+ADVAPI32.CreateProcessAsUserW.restype = BOOL
+ADVAPI32.GetTokenInformation.argtypes = [HANDLE, c_int, LPVOID, DWORD, POINTER(DWORD)]
+ADVAPI32.GetTokenInformation.restype = BOOL
 
 NTDLL.NtQueryInformationProcess.restype = c_int
 NTDLL.NtQueryInformationProcess.argtypes = [c_void_p, c_int, c_void_p, c_ulong, POINTER(c_ulong)]
@@ -185,10 +249,27 @@ def NT_SUCCESS(val):
     return val >= 0
 
 
+def _is_valid_handle(handle) -> bool:
+    return bool(getattr(handle, "value", handle))
+
+
+def _raw_handle_value(handle) -> int:
+    if isinstance(handle, int) and not isinstance(handle, bool):
+        return handle
+    if isinstance(handle, c_void_p):
+        return handle.value or 0
+    return 0
+
+
 class Process:
     """Windows process."""
 
     process_num = 0
+    _monitor_handles: dict[int, tuple[object, str]] = {}
+    _monitor_handles_lock = threading.Lock()
+    _config_lock = threading.Lock()
+    _logserver_lock = threading.Lock()
+    _configured_pids: dict[int, int | None] = {}
     # This adds 1 up to 30 times of 20 minutes to the startup
     # time of the process, therefore bypassing anti-vm checks
     # which check whether the VM has only been up for <10 minutes.
@@ -211,17 +292,111 @@ class Process:
         self.system_info = SYSTEM_INFO()
         self.critical = False
         self.path = None
+        self.last_error = None
+        self._open_failed = False
+        self._cached_image_name = ""
 
     def __del__(self):
         """Close open handles."""
-        if hasattr(self, "h_process") and self.h_process != KERNEL32.GetCurrentProcess():
-            KERNEL32.CloseHandle(self.h_process)
-        if hasattr(self, "h_thread") and self.h_thread != 0:
-            KERNEL32.CloseHandle(self.h_thread)
+        h_proc = _raw_handle_value(getattr(self, "h_process", 0))
+        if h_proc and h_proc != _raw_handle_value(KERNEL32.GetCurrentProcess()):
+            KERNEL32.CloseHandle(h_proc)
+        h_thread = _raw_handle_value(getattr(self, "h_thread", 0))
+        if h_thread:
+            KERNEL32.CloseHandle(h_thread)
 
     def fill_system_info(self):
         """Get system information."""
         KERNEL32.GetSystemInfo(byref(self.system_info))
+
+    def retain_monitor_handle(self) -> bool:
+        """Retain a limited-query handle so the kernel keeps the exit code until reaped."""
+        if not self.pid:
+            return False
+
+        pid = int(self.pid)
+        image_name = self.get_image_name() or self._cached_image_name
+        h_mon = KERNEL32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        valid_h = _is_valid_handle(h_mon)
+
+        with self._monitor_handles_lock:
+            old = self._monitor_handles.get(pid)
+            if old and _is_valid_handle(old[0]):
+                KERNEL32.CloseHandle(old[0])
+            if valid_h or image_name:
+                self._monitor_handles[pid] = (h_mon if valid_h else None, image_name)
+            else:
+                self._monitor_handles.pop(pid, None)
+        return valid_h
+
+    @classmethod
+    def retain_pid_monitor_handle(cls, pid: int, image_name: str = "") -> bool:
+        """Retain a limited-query monitor handle for a tracked PID if not already held."""
+        pid = int(pid)
+        if not pid:
+            return False
+
+        with cls._monitor_handles_lock:
+            existing = cls._monitor_handles.get(pid)
+            if existing and _is_valid_handle(existing[0]):
+                if image_name and not existing[1]:
+                    cls._monitor_handles[pid] = (existing[0], image_name)
+                return True
+            existing_name = existing[1] if existing else ""
+
+        if not image_name and existing_name:
+            image_name = existing_name
+
+        h_mon = KERNEL32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not _is_valid_handle(h_mon):
+            if image_name:
+                with cls._monitor_handles_lock:
+                    existing = cls._monitor_handles.get(pid)
+                    if existing and _is_valid_handle(existing[0]):
+                        if not existing[1]:
+                            cls._monitor_handles[pid] = (existing[0], image_name)
+                        return True
+                    cls._monitor_handles[pid] = (None, image_name)
+            return False
+
+        if not image_name:
+            image_name_buf = c_buffer(MAX_PATH)
+            n = PSAPI.GetProcessImageFileNameA(h_mon, image_name_buf, MAX_PATH)
+            if n:
+                image_name = image_name_buf.value.decode(errors="replace").split("\\")[-1]
+
+        with cls._monitor_handles_lock:
+            existing = cls._monitor_handles.get(pid)
+            if existing and _is_valid_handle(existing[0]):
+                KERNEL32.CloseHandle(h_mon)
+                if image_name and not existing[1]:
+                    cls._monitor_handles[pid] = (existing[0], image_name)
+                return True
+            cls._monitor_handles[pid] = (h_mon, image_name or (existing[1] if existing else ""))
+        return True
+
+    @classmethod
+    def release_monitor_handle(cls, pid: int) -> None:
+        """Close and remove any retained monitor handle for the given PID."""
+        pid = int(pid)
+        with cls._monitor_handles_lock:
+            entry = cls._monitor_handles.pop(pid, None)
+            if entry and _is_valid_handle(entry[0]):
+                KERNEL32.CloseHandle(entry[0])
+        with cls._config_lock:
+            cls._configured_pids.pop(pid, None)
+
+    @classmethod
+    def clear_monitor_handles(cls) -> None:
+        """Close and clear all retained monitor handles."""
+        with cls._monitor_handles_lock:
+            entries = list(cls._monitor_handles.values())
+            cls._monitor_handles.clear()
+            for h_mon, _ in entries:
+                if _is_valid_handle(h_mon):
+                    KERNEL32.CloseHandle(h_mon)
+        with cls._config_lock:
+            cls._configured_pids.clear()
 
     def open(self):
         """Open a process and/or thread.
@@ -229,26 +404,41 @@ class Process:
         """
         # Logging calls in this method can get really noisy since it's called a
         # lot. As a result only failed ctypes calls are logged, nothing else.
-        ret = bool(self.pid or self.thread_id)
-        if self.pid and not self.h_process:
-            if self.pid == os.getpid():
-                self.h_process = KERNEL32.GetCurrentProcess()
+        proc_ok = False
+        thread_ok = False
+        if self.pid:
+            if _is_valid_handle(self.h_process):
+                proc_ok = True
+            elif self._open_failed:
+                proc_ok = False
             else:
-                self.h_process = KERNEL32.OpenProcess(PROCESS_ALL_ACCESS, False, self.pid)
-                if not self.h_process:
-                    self.h_process = KERNEL32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, self.pid)
+                if self.pid == os.getpid():
+                    self.h_process = KERNEL32.GetCurrentProcess()
+                else:
+                    self.h_process = KERNEL32.OpenProcess(PROCESS_ALL_ACCESS, False, self.pid)
+                    if not _is_valid_handle(self.h_process):
+                        self.h_process = KERNEL32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, self.pid)
 
-            ret = True
+                if not _is_valid_handle(self.h_process):
+                    self._open_failed = True
+                    log.warning("failed to open process %d", self.pid)
+                    proc_ok = False
+                else:
+                    self._open_failed = False
+                    proc_ok = True
 
-            if not self.h_process:
-                log.warning("failed to open process %d", self.pid)
+        if self.thread_id:
+            if _is_valid_handle(self.h_thread):
+                thread_ok = True
+            else:
+                self.h_thread = KERNEL32.OpenThread(THREAD_ALL_ACCESS, False, self.thread_id)
+                if not _is_valid_handle(self.h_thread):
+                    log.warning("OpenThread(THREAD_ALL_ACCESS, ...) failed for thread %d", self.thread_id)
+                    thread_ok = False
+                else:
+                    thread_ok = True
 
-        if self.thread_id and not self.h_thread:
-            self.h_thread = KERNEL32.OpenThread(THREAD_ALL_ACCESS, False, self.thread_id)
-            if not self.h_thread:
-                log.warning("OpenThread(THREAD_ALL_ACCESS, ...) failed for thread %d", self.thread_id)
-            ret = True
-        return ret
+        return bool(proc_ok or thread_ok)
 
     def close(self):
         """Close any open handles.
@@ -275,11 +465,32 @@ class Process:
 
         @return: exit code value.
         """
-        if not self.h_process:
+        h_proc = self.h_process if _is_valid_handle(self.h_process) else None
+        if h_proc is None and self.pid:
+            mon_failed = False
+            with self._monitor_handles_lock:
+                mon = self._monitor_handles.get(int(self.pid))
+                if mon and _is_valid_handle(mon[0]):
+                    exit_code = c_ulong(0)
+                    ok = KERNEL32.GetExitCodeProcess(mon[0], byref(exit_code))
+                    if ok:
+                        return exit_code.value
+                    mon_failed = True
+            if mon_failed:
+                log.debug("Failed getting exit code for %s", self)
+                return None
+
+        if h_proc is None:
             self.open()
+            if _is_valid_handle(self.h_process):
+                h_proc = self.h_process
+
+        if h_proc is None:
+            log.debug("Failed getting exit code for %s", self)
+            return None
 
         exit_code = c_ulong(0)
-        ok = KERNEL32.GetExitCodeProcess(self.h_process, byref(exit_code))
+        ok = KERNEL32.GetExitCodeProcess(h_proc, byref(exit_code))
         if not ok:
             log.debug("Failed getting exit code for %s", self)
             return None
@@ -311,25 +522,89 @@ class Process:
 
         return ""
 
+    def get_command_line(self):
+        """Get process command line via ProcessCommandLineInformation (Windows 8.1+).
+        @return: decoded command line string, or empty string if unavailable.
+        """
+        if not _is_valid_handle(self.h_process):
+            if self._open_failed or not self.open() or not _is_valid_handle(self.h_process):
+                return ""
+
+        buf = create_string_buffer(4096)
+        size = c_ulong(0)
+        try:
+            ret = NTDLL.NtQueryInformationProcess(
+                self.h_process, PROCESS_COMMAND_LINE_INFORMATION, byref(buf), sizeof(buf), byref(size)
+            )
+            if (
+                not NT_SUCCESS(ret)
+                and (ret & 0xFFFFFFFF) in _COMMAND_LINE_RETRY_STATUSES
+                and sizeof(buf) < size.value <= _MAX_COMMAND_LINE_BUFFER_SIZE
+            ):
+                buf = create_string_buffer(size.value)
+                ret = NTDLL.NtQueryInformationProcess(
+                    self.h_process, PROCESS_COMMAND_LINE_INFORMATION, byref(buf), sizeof(buf), byref(size)
+                )
+
+            if NT_SUCCESS(ret) and size.value >= sizeof(_UNICODE_STRING_PTR):
+                us = _UNICODE_STRING_PTR.from_buffer_copy(buf.raw[: sizeof(_UNICODE_STRING_PTR)])
+                if us.Buffer and us.Length:
+                    buf_addr = addressof(buf)
+                    if buf_addr <= us.Buffer and us.Buffer + us.Length <= buf_addr + sizeof(buf):
+                        offset = us.Buffer - buf_addr
+                        return buf.raw[offset : offset + us.Length].decode("utf-16le", errors="ignore")
+                    return string_at(us.Buffer, us.Length).decode("utf-16le", errors="ignore")
+        except Exception as e:
+            log.debug("Failed getting command line for pid %d: %s", self.pid, e)
+
+        return ""
+
     def get_folder_path(self, csidl):
         """Use SHGetFolderPathW to get the system folder path for a given CSIDL."""
         buf = create_unicode_buffer(MAX_PATH)
-        windll.shell32.SHGetFolderPathW(None, csidl, None, 0, buf)
+        SHELL32.SHGetFolderPathW(None, csidl, None, 0, buf)
         return buf.value
 
     def get_image_name(self):
         """Get the image name; returns an empty string on error."""
-        if not self.h_process:
-            self.open()
+        if self._cached_image_name:
+            return self._cached_image_name
+
+        h_proc = self.h_process if _is_valid_handle(self.h_process) else None
+        if self.pid:
+            with self._monitor_handles_lock:
+                mon = self._monitor_handles.get(int(self.pid))
+                if mon and mon[1]:
+                    self._cached_image_name = mon[1]
+                    return mon[1]
+                if h_proc is None and mon and _is_valid_handle(mon[0]):
+                    image_name_buf = c_buffer(MAX_PATH)
+                    n = PSAPI.GetProcessImageFileNameA(mon[0], image_name_buf, MAX_PATH)
+                    if not n:
+                        log.debug("Failed getting image name for pid %d", self.pid)
+                        return ""
+                    image_name = image_name_buf.value.decode(errors="replace")
+                    name = image_name.split("\\")[-1]
+                    if name:
+                        self._cached_image_name = name
+                    return name
+
+        if h_proc is None:
+            if self._open_failed or not self.open() or not _is_valid_handle(self.h_process):
+                return ""
+            h_proc = self.h_process
 
         ret = ""
         image_name_buf = c_buffer(MAX_PATH)
-        n = PSAPI.GetProcessImageFileNameA(self.h_process, image_name_buf, MAX_PATH)
+        n = PSAPI.GetProcessImageFileNameA(h_proc, image_name_buf, MAX_PATH)
         if not n:
             log.debug("Failed getting image name for pid %d", self.pid)
             return ret
-        image_name = image_name_buf.value.decode()
-        return image_name.split("\\")[-1]
+        image_name = image_name_buf.value.decode(errors="replace")
+        name = image_name.split("\\")[-1]
+        if name:
+            self._cached_image_name = name
+        return name
 
     def is_alive(self):
         """Process is alive?
@@ -495,22 +770,22 @@ class Process:
         log.info("[-] Service : %s", service_name)
 
         _ = Path(new_inf).write_text(inf_data)
-        os_is_64bit = is_os_64bit()
-        if os_is_64bit:
-            wow64 = c_ulong(0)
-            KERNEL32.Wow64DisableWow64FsRedirection(byref(wow64))
+        wow64_disabled = False
+        wow64 = HANDLE(0)
+        if is_os_64bit() and sys.maxsize == 2**31 - 1:
+            wow64_disabled = bool(KERNEL32.Wow64DisableWow64FsRedirection(byref(wow64)))
 
         os.system(f'cmd /c "rundll32 setupapi.dll, InstallHinfSection DefaultInstall 132 {new_inf}"')
         os.system(f"net start {service_name}")
 
-        si = STARTUPINFO()
+        si = STARTUPINFOW()
         si.cb = sizeof(si)
         pi = PROCESS_INFORMATION()
         cr = CREATE_NEW_CONSOLE
 
-        ldp = KERNEL32.CreateProcessW(new_exe, None, None, None, None, cr, None, os.getenv("TEMP"), byref(si), byref(pi))
+        ldp = KERNEL32.CreateProcessW(new_exe, None, None, None, False, cr, None, os.getenv("TEMP"), byref(si), byref(pi))
         if not ldp:
-            if os_is_64bit:
+            if wow64_disabled:
                 KERNEL32.Wow64RevertWow64FsRedirection(wow64)
             log.error("Failed starting %s.exe", exe_name)
             return False
@@ -524,42 +799,82 @@ class Process:
 
         log.info("Sending startup information")
         hFile = KERNEL32.CreateFileW(PATH_KERNEL_DRIVER, GENERIC_READ | GENERIC_WRITE, 0, None, OPEN_EXISTING, 0, None)
-        if os_is_64bit:
+        if wow64_disabled:
             KERNEL32.Wow64RevertWow64FsRedirection(wow64)
 
         if hFile and hFile != HANDLE(-1).value:
-            p = Process(pid=os.getpid())
-            ppid = p.get_parent_pid()
-            pid_vboxservice = 0
-            pid_vboxtray = 0
+            try:
+                p = Process(pid=os.getpid())
+                ppid = p.get_parent_pid()
+                pid_vboxservice = 0
+                pid_vboxtray = 0
 
-            # get pid of VBoxService.exe and VBoxTray.exe
-            proc_info = PROCESSENTRY32()
-            proc_info.dwSize = sizeof(PROCESSENTRY32)
+                # get pid of VBoxService.exe and VBoxTray.exe
+                proc_info = PROCESSENTRY32()
+                proc_info.dwSize = sizeof(PROCESSENTRY32)
 
-            snapshot = KERNEL32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-            flag = KERNEL32.Process32First(snapshot, byref(proc_info))
-            while flag:
-                if proc_info.sz_exeFile == "VBoxService.exe":
-                    log.info("VBoxService.exe found!")
-                    pid_vboxservice = proc_info.th32ProcessID
-                elif proc_info.sz_exeFile == "VBoxTray.exe":
-                    pid_vboxtray = proc_info.th32ProcessID
-                    log.info("VBoxTray.exe found!")
+                snapshot = KERNEL32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+                if snapshot and snapshot != HANDLE(-1).value:
+                    try:
+                        flag = KERNEL32.Process32First(snapshot, byref(proc_info))
+                        while flag:
+                            if proc_info.sz_exeFile == b"VBoxService.exe":
+                                log.info("VBoxService.exe found!")
+                                pid_vboxservice = proc_info.th32ProcessID
+                            elif proc_info.sz_exeFile == b"VBoxTray.exe":
+                                pid_vboxtray = proc_info.th32ProcessID
+                                log.info("VBoxTray.exe found!")
 
-                flag = KERNEL32.Process32Next(snapshot, byref(proc_info))
+                            flag = KERNEL32.Process32Next(snapshot, byref(proc_info))
+                    finally:
+                        KERNEL32.CloseHandle(snapshot)
 
-            bytes_returned = c_ulong(0)
-            msg = f"{self.pid}_{ppid}_{os.getpid()}_{pi.dwProcessId}_{pid_vboxservice}_{pid_vboxtray}\0"
-            KERNEL32.DeviceIoControl(hFile, IOCTL_PID, msg, len(msg), None, 0, byref(bytes_returned), None)
-            msg = f"{Path.cwd()}\0"
-            KERNEL32.DeviceIoControl(hFile, IOCTL_CUCKOO_PATH, msg, len(msg), None, 0, byref(bytes_returned), None)
+                bytes_returned = c_ulong(0)
+                msg = f"{self.pid}_{ppid}_{os.getpid()}_{pi.dwProcessId}_{pid_vboxservice}_{pid_vboxtray}\0".encode("utf-8")
+                KERNEL32.DeviceIoControl(hFile, IOCTL_PID, msg, len(msg), None, 0, byref(bytes_returned), None)
+                msg = f"{Path.cwd()}\0".encode("utf-8")
+                KERNEL32.DeviceIoControl(hFile, IOCTL_CUCKOO_PATH, msg, len(msg), None, 0, byref(bytes_returned), None)
+            finally:
+                KERNEL32.CloseHandle(hFile)
         else:
             log.warning("Failed to access kernel driver")
 
         return True
 
-    def build_parent_attribute_list(self) -> Tuple[LPVOID, Array[c_char], HANDLE]:
+    @staticmethod
+    def duplicate_own_primary_token():
+        """Return a primary token duplicated from this (analyzer) process, or None on failure.
+        A sibling of the caller's token can be assigned by CreateProcessAsUserW without SeAssignPrimaryTokenPrivilege.
+        """
+        h_token = HANDLE()
+        if not ADVAPI32.OpenProcessToken(
+            KERNEL32.GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, byref(h_token)
+        ):
+            log.warning("OpenProcessToken failed: %s", get_error_string(KERNEL32.GetLastError()))
+            return None
+        h_dup = HANDLE()
+        ok = ADVAPI32.DuplicateTokenEx(h_token, MAXIMUM_ALLOWED, None, SECURITY_IMPERSONATION, TOKEN_TYPE_PRIMARY, byref(h_dup))
+        last_error = KERNEL32.GetLastError()
+        KERNEL32.CloseHandle(h_token)
+        if not ok:
+            log.warning("DuplicateTokenEx failed: %s", get_error_string(last_error))
+            return None
+        return h_dup
+
+    def is_elevated(self):
+        """Return True/False for the process token's elevation, or None if it can't be queried."""
+        h_token = HANDLE()
+        if not self.h_process or not ADVAPI32.OpenProcessToken(self.h_process, TOKEN_QUERY, byref(h_token)):
+            return None
+        elevation = DWORD()
+        returned = DWORD()
+        ok = ADVAPI32.GetTokenInformation(h_token, TOKEN_ELEVATION_CLASS, byref(elevation), sizeof(elevation), byref(returned))
+        KERNEL32.CloseHandle(h_token)
+        return bool(elevation.value) if ok else None
+
+    # Quoted: ctypes.Array is not subscriptable at runtime before Python 3.9 (Windows 7 guests run 3.8),
+    # and an unquoted annotation is evaluated at import time, which kills the whole analyzer.
+    def build_parent_attribute_list(self) -> "Tuple[LPVOID, Array[c_char], HANDLE]":
         cb_attribute_list_size = SIZE_T(0)
         ok = KERNEL32.InitializeProcThreadAttributeList(None, 1, 0, byref(cb_attribute_list_size))
         last_error = KERNEL32.GetLastError()
@@ -568,21 +883,25 @@ class Process:
                 "InitializeProcThreadAttributeList(size probe) unexpected result: ok=%s last_error=%d size=%d",
                 ok, last_error, cb_attribute_list_size.value
             )
+            return None, None, None
 
         attr_buf = create_string_buffer(cb_attribute_list_size.value)
         attr_list = cast(attr_buf, LPVOID)
 
         if not KERNEL32.InitializeProcThreadAttributeList(attr_list, 1, 0, byref(cb_attribute_list_size)):
             log.error("InitializeProcThreadAttributeList(init)")
+            return None, None, None
 
         hwnd = windll.user32.GetShellWindow()
         explorer_pid = DWORD()
         windll.user32.GetWindowThreadProcessId(hwnd, byref(explorer_pid))
+        log.debug("Explorer parent pid: %d", explorer_pid.value)
 
         raw_parent = KERNEL32.OpenProcess(PROCESS_CREATE_PROCESS, False, explorer_pid)
         if not raw_parent:
             KERNEL32.DeleteProcThreadAttributeList(attr_list)
             log.error("OpenProcess")
+            return None, None, None
 
         h_parent = HANDLE(raw_parent)
         if not KERNEL32.UpdateProcThreadAttribute(
@@ -597,6 +916,7 @@ class Process:
             KERNEL32.CloseHandle(h_parent)
             KERNEL32.DeleteProcThreadAttributeList(attr_list)
             log.error("UpdateProcThreadAttribute")
+            return None, None, None
 
         return attr_list, attr_buf, h_parent
 
@@ -636,14 +956,6 @@ class Process:
             log.error('Unable to access file at path "%s", execution aborted', path)
             return False
 
-        startup_info = STARTUPINFOEXW()
-        startup_info.StartupInfo.cb = sizeof(STARTUPINFOEXW)
-        attr_list, attr_buf, h_parent = self.build_parent_attribute_list()
-        startup_info.lpAttributeList = attr_list
-        # STARTF_USESHOWWINDOW
-        startup_info.StartupInfo.dwFlags = 1
-        # SW_SHOWNORMAL
-        startup_info.StartupInfo.wShowWindow = 1
         process_info = PROCESS_INFORMATION()
 
         arguments = f'"{path}" '
@@ -651,7 +963,6 @@ class Process:
             arguments += args
 
         self.path = path
-        creation_flags = CREATE_NEW_CONSOLE | EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED
 
         # Use the custom execution directory if provided, otherwise launch in the same location
         # where the sample resides (default %TEMP%)
@@ -662,21 +973,60 @@ class Process:
         # Try to create the custom directories so that the execution path is deemed valid
         create_custom_folders(execution_directory)
 
-        created = KERNEL32.CreateProcessW(
-            path, arguments, None, None, False, creation_flags, None, execution_directory, byref(startup_info), byref(process_info)
-        )
-        last_error = KERNEL32.GetLastError()
+        created = False
+        # Use explorer.exe as parent (explorer_parent=0 disables). The child would inherit explorer's non-elevated
+        # token, so pass a copy of ours. Never launch with the parent attribute but no explicit token.
+        if str(self.options.get(OPT_EXPLORER_PARENT, "1")).strip().lower() not in ("0", "false", "no", "off"):
+            h_token = self.duplicate_own_primary_token()
+            if h_token:
+                attr_list = None
+                h_parent = None
+                try:
+                    attr_list, attr_buf, h_parent = self.build_parent_attribute_list()
+                    if attr_list:
+                        startup_info = STARTUPINFOEXW()
+                        startup_info.StartupInfo.cb = sizeof(STARTUPINFOEXW)
+                        startup_info.lpAttributeList = attr_list
+                        # STARTF_USESHOWWINDOW
+                        startup_info.StartupInfo.dwFlags = 1
+                        # SW_SHOWNORMAL
+                        startup_info.StartupInfo.wShowWindow = 1
+                        creation_flags = CREATE_NEW_CONSOLE | EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED
 
-        KERNEL32.CloseHandle(h_parent)
-        KERNEL32.DeleteProcThreadAttributeList(attr_list)
+                        created = ADVAPI32.CreateProcessAsUserW(
+                            h_token,
+                            path,
+                            arguments,
+                            None,
+                            None,
+                            False,
+                            creation_flags,
+                            None,
+                            execution_directory,
+                            byref(startup_info),
+                            byref(process_info),
+                        )
+                        last_error = KERNEL32.GetLastError()
+
+                        if not created:
+                            log.warning(
+                                'Failed to execute process from path "%s" with explorer parent (Error: %s), retrying without parent attribute',
+                                path,
+                                get_error_string(last_error),
+                            )
+                    else:
+                        log.warning("Could not build explorer parent attribute list, launching without explorer parent")
+                finally:
+                    if h_parent:
+                        KERNEL32.CloseHandle(h_parent)
+                    if attr_list:
+                        KERNEL32.DeleteProcThreadAttributeList(attr_list)
+                    KERNEL32.CloseHandle(h_token)
+            else:
+                log.warning("Could not duplicate the analyzer token, launching without explorer parent")
 
         if not created:
-            log.warning(
-                'Failed to execute process from path "%s" with explorer parent (Error: %s), retrying without parent attribute',
-                path,
-                get_error_string(last_error),
-            )
-            fallback_startup_info = STARTUPINFO()
+            fallback_startup_info = STARTUPINFOW()
             fallback_startup_info.cb = sizeof(fallback_startup_info)
             fallback_startup_info.dwFlags = 1
             fallback_startup_info.wShowWindow = 1
@@ -699,18 +1049,26 @@ class Process:
             self.h_process = process_info.hProcess
             self.thread_id = process_info.dwThreadId
             self.h_thread = process_info.hThread
+            self.last_error = None
+            self._open_failed = False
+            if path and not self._cached_image_name:
+                self._cached_image_name = ntpath.basename(path)
             log.info('Successfully executed process from path "%s" with arguments "%s" with pid %d', path, args or "", self.pid)
+            if log.isEnabledFor(logging.DEBUG):
+                log.debug("Process %d token elevated: %s", self.pid, self.is_elevated())
             # self.log_process_tree(os.path.basename(path))
             if kernel_analysis:
                 return self.kernel_analyze()
 
             return True
         else:
+            error_code = KERNEL32.GetLastError()
+            self.last_error = get_error_string(error_code)
             log.error(
                 'Failed to execute process from path "%s" with arguments "%s" (Error: %s)',
                 path,
                 args,
-                get_error_string(KERNEL32.GetLastError()),
+                self.last_error,
             )
             return False
 
@@ -723,7 +1081,7 @@ class Process:
 
         KERNEL32.Sleep(2000)
 
-        if KERNEL32.ResumeThread(self.h_thread) != -1:
+        if KERNEL32.ResumeThread(self.h_thread) not in (-1, 0xFFFFFFFF):
             log.info("Successfully resumed process with pid %d", self.pid)
             return True
         else:
@@ -769,7 +1127,7 @@ class Process:
 
     def set_terminate_event(self):
         """Sets the termination event for the process."""
-        if self.h_process == 0:
+        if not self.h_process:
             self.open()
 
         event_name = TERMINATE_EVENT + str(self.pid)
@@ -804,7 +1162,7 @@ class Process:
         """Terminate process.
         @return: operation status.
         """
-        if self.h_process == 0:
+        if not self.h_process:
             self.open()
 
         if KERNEL32.TerminateProcess(self.h_process, 1):
@@ -818,7 +1176,7 @@ class Process:
         """Determines if a process is 64bit.
         @return: True if 64bit, False if not
         """
-        if self.h_process == 0:
+        if not self.h_process:
             self.open()
 
         with contextlib.suppress(Exception):
@@ -828,40 +1186,109 @@ class Process:
                 return True
         return False
 
+    def _get_process_creation_time(self) -> int | None:
+        """Return the Win32 FILETIME creation timestamp for this process, or None if unavailable."""
+        creation = FILETIME()
+        exit_time = FILETIME()
+        kernel_time = FILETIME()
+        user_time = FILETIME()
+
+        if _is_valid_handle(self.h_process):
+            try:
+                if KERNEL32.GetProcessTimes(
+                    self.h_process, byref(creation), byref(exit_time), byref(kernel_time), byref(user_time)
+                ):
+                    ts = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+                    return ts or None
+            except Exception:
+                return None
+            return None
+
+        if self.pid:
+            with self._monitor_handles_lock:
+                mon = self._monitor_handles.get(int(self.pid))
+                if mon and _is_valid_handle(mon[0]):
+                    try:
+                        if KERNEL32.GetProcessTimes(
+                            mon[0], byref(creation), byref(exit_time), byref(kernel_time), byref(user_time)
+                        ):
+                            ts = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+                            return ts or None
+                    except Exception:
+                        return None
+        return None
+
+    @staticmethod
+    def _replace_config_file(tmp_path: str, config_path: str, max_attempts: int = 5) -> None:
+        """Atomically replace config_path with bounded retry on Windows sharing violations."""
+        for attempt in range(max_attempts):
+            try:
+                os.replace(tmp_path, config_path)
+                return
+            except PermissionError as err:
+                winerror = getattr(err, "winerror", None)
+                if (winerror is not None and winerror not in (5, 32)) or attempt + 1 >= max_attempts:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+            except OSError as err:
+                if getattr(err, "winerror", None) not in (5, 32) or attempt + 1 >= max_attempts:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+
     def write_monitor_config(self, interest=None, nosleepskip=False):
-        config_path = os.path.join(Path.cwd(), "dll", f"{self.pid}.ini")
-        log.info("Monitor config for process %s: %s", self.pid, config_path)
+        pid = int(self.pid)
+        config_path = os.path.join(Path.cwd(), "dll", f"{pid}.ini")
+        logserver_path = f"{LOGSERVER_PREFIX}{pid}"
+        interest_str = interest or ""
 
-        # start the logserver for this monitored process
-        logserver_path = f"{LOGSERVER_PREFIX}{self.pid}"
-        if logserver_path not in LOGSERVER_POOL:
-            LOGSERVER_POOL[logserver_path] = LogServer(self.config.ip, self.config.port, logserver_path)
+        # Start the logserver outside _config_lock so a stalled TCP connect()
+        # cannot block release_monitor_handle() or Analyzer.process_lock.
+        with self._logserver_lock:
+            existing_server = LOGSERVER_POOL.get(logserver_path)
+            if existing_server is None or existing_server.thread is None or not existing_server.thread.is_alive():
+                LOGSERVER_POOL[logserver_path] = LogServer(self.config.ip, self.config.port, logserver_path)
 
-        if "tlsdump" not in self.options:
-            Process.process_num += 1
-        firstproc = Process.process_num == 1
+        creation_time = self._get_process_creation_time()
 
-        with open(config_path, "w", encoding="utf-8") as config:
-            config.write(f"host-ip={self.config.ip}\n")
-            config.write(f"host-port={self.config.port}\n")
-            config.write(f"pipe={PIPE}\n")
-            config.write(f"logserver={logserver_path}\n")
-            config.write(f"results={PATHS['root']}\n")
-            config.write(f"analyzer={Path.cwd()}\n")
-            config.write(f"pythonpath={os.path.dirname(sys.executable)}\n")
-            config.write(f"first-process={1 if firstproc else 0}\n")
-            config.write(f"startup-time={Process.startup_time}\n")
-            config.write(f"file-of-interest={interest}\n")
-            config.write(f"shutdown-mutex={SHUTDOWN_MUTEX}\n")
-            config.write(f"terminate-event={TERMINATE_EVENT}{self.pid}\n")
+        with self._config_lock:
+            if (
+                pid in self._configured_pids
+                and os.path.isfile(config_path)
+                and self._configured_pids[pid] == creation_time
+            ):
+                log.debug("Reusing existing monitor config for process %s: %s", pid, config_path)
+                return False
+
+            log.info("Monitor config for process %s: %s", pid, config_path)
+
+            next_process_num = Process.process_num + (0 if "tlsdump" in self.options else 1)
+            firstproc = next_process_num == 1
+
+            lines = [
+                f"host-ip={self.config.ip}\n",
+                f"host-port={self.config.port}\n",
+                f"pipe={PIPE}\n",
+                f"logserver={logserver_path}\n",
+                f"results={PATHS['root']}\n",
+                f"analyzer={Path.cwd()}\n",
+                f"pythonpath={os.path.dirname(sys.executable)}\n",
+                f"first-process={1 if firstproc else 0}\n",
+                f"startup-time={Process.startup_time}\n",
+                f"file-of-interest={interest}\n",
+                f"shutdown-mutex={SHUTDOWN_MUTEX}\n",
+                f"terminate-event={TERMINATE_EVENT}{pid}\n",
+            ]
 
             if nosleepskip or (
-                "force-sleepskip" not in self.options and len(interest) > 2 and interest[:2] != "\\:" and Process.process_num <= 2
+                "force-sleepskip" not in self.options
+                and len(interest_str) > 2
+                and interest_str[:2] != "\\:"
+                and next_process_num <= 2
             ):
-                config.write("force-sleepskip=0\n")
+                lines.append("force-sleepskip=0\n")
 
             if "norefer" not in self.options and "referrer" not in self.options:
-                config.write(f"referrer={get_referrer_url(interest)}\n")
+                lines.append(f"referrer={get_referrer_url(interest_str)}\n")
 
             server_options = [
                 "dll",
@@ -870,6 +1297,7 @@ class Process:
                 "loader_64",
                 "route",
                 "nohuman",
+                "nouia",
                 "main_task_id",
                 "function",
                 "file",
@@ -879,12 +1307,26 @@ class Process:
                 "pre_script_timeout",
                 "during_script_args",
                 "ttd",
+                OPT_EXPLORER_PARENT,
             ]
 
             for optname, option in self.options.items():
                 if optname not in server_options:
-                    config.write(f"{optname}={option}\n")
+                    lines.append(f"{optname}={option}\n")
                     log.info("Option '%s' with value '%s' sent to monitor", optname, option)
+
+            tmp_path = f"{config_path}.{threading.get_ident()}.tmp"
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as config:
+                    config.writelines(lines)
+                self._replace_config_file(tmp_path, config_path)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    os.remove(tmp_path)
+                raise
+            Process.process_num = next_process_num
+            self._configured_pids[pid] = creation_time
+            return True
 
     def inject(self, interest=None, nosleepskip=False):
         """Cuckoo DLL injection.
@@ -933,26 +1375,39 @@ class Process:
         if ttd:
             self.options["no-iat"] = 1
 
-        self.write_monitor_config(interest, nosleepskip)
-
-        path = os.path.dirname(nt_path_to_dos_path_ansi(self.get_filepath()))
-
-        if self.detect_dll_sideloading(path) and self.has_msimg32(path):
-            self.deploy_version_proxy(path)
-            return True
-
-        log.info("%s DLL to inject is %s, loader %s", bit_str, dll, bin_name)
-
+        created_config = self.write_monitor_config(interest, nosleepskip)
+        inject_ok = False
         try:
-            ret = subprocess.run([bin_name, "inject", str(self.pid), str(thread_id), dll])
+            path = os.path.dirname(nt_path_to_dos_path_ansi(self.get_filepath()))
 
-            if ret.returncode == 1:
-                log.info("Injected into %s %s", bit_str, self)
-            elif ret.returncode != 0:
-                log.error("Unable to inject into %s process with pid %d, error: %d", bit_str, self.pid, ret.returncode)
-        except Exception as e:
-            log.error("Error running process: %s", e)
-            return False
+            if self.detect_dll_sideloading(path) and self.has_msimg32(path):
+                self.deploy_version_proxy(path)
+                inject_ok = True
+                return True
+
+            log.info("%s DLL to inject is %s, loader %s", bit_str, dll, bin_name)
+
+            try:
+                ret = subprocess.run([bin_name, "inject", str(self.pid), str(thread_id), dll])
+
+                if ret.returncode == 1:
+                    log.info("Injected into %s %s", bit_str, self)
+                    inject_ok = True
+                elif ret.returncode == 0:
+                    inject_ok = True
+                else:
+                    log.error("Unable to inject into %s process with pid %d, error: %d", bit_str, self.pid, ret.returncode)
+            except Exception as e:
+                log.error("Error running process: %s", e)
+                return False
+        finally:
+            if not inject_ok:
+                pid = int(self.pid)
+                with self._monitor_handles_lock:
+                    actively_monitored = pid in self._monitor_handles
+                if created_config or not actively_monitored:
+                    with self._config_lock:
+                        self._configured_pids.pop(pid, None)
 
         if not ttd:
             return True

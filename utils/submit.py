@@ -23,7 +23,7 @@ from lib.cuckoo.common.colors import bold, green, red, yellow
 from lib.cuckoo.common.exceptions import CuckooDemuxError
 from lib.cuckoo.common.objects import File
 from lib.cuckoo.common.path_utils import path_exists
-from lib.cuckoo.common.utils import sanitize_filename, store_temp_file, to_unicode
+from lib.cuckoo.common.utils import SampleHashReader, sanitize_filename, store_temp_file, to_unicode
 from lib.cuckoo.core.database import Database, init_database
 from lib.cuckoo.core.startup import check_user_permissions
 
@@ -49,6 +49,7 @@ def submit_file(
     quiet: bool = False,
     category: Optional[str] = None,
     filename: Optional[str] = None,
+    attributes: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[int], Dict[str, Any]]:
     if not File(file_path).get_size():
         if not quiet:
@@ -57,7 +58,7 @@ def submit_file(
 
     if unique:
         with db.session.begin():
-            already_exists = db.check_file_uniq(File(file_path).get_sha256())
+            already_exists = db.check_file_uniq(File(file_path).calc_sha256())
         if already_exists:
             msg = ": Sample {0} (skipping file)".format(file_path)
             if not quiet:
@@ -77,7 +78,12 @@ def submit_file(
         with open(file_path, "rb") as f:
             if not filename:
                 filename = os.path.basename(file_path)
-            tmp_path = store_temp_file(f.read(), sanitize_filename(filename))
+            reader = SampleHashReader(f)
+            tmp_path = store_temp_file(reader, sanitize_filename(filename))
+        precomputed_hashes = None
+        if reader.bytes_read > 0:
+            path_key = tmp_path.decode("utf-8", "replace") if isinstance(tmp_path, bytes) else tmp_path
+            precomputed_hashes = {path_key: reader.digests()}
 
         with db.session.begin():
             # ToDo expose extra_details["errors"]
@@ -96,6 +102,8 @@ def submit_file(
                 tags=tags,
                 route=route,
                 category=category,
+                attributes=attributes,
+                precomputed_hashes=precomputed_hashes,
             )
         return task_ids, extra_details
     except CuckooDemuxError as e:
@@ -201,8 +209,7 @@ def main() -> Optional[bool]:
     try:
         args = parser.parse_args()
     except IOError as e:
-        parser.error(e)
-        return False
+        parser.error(str(e))
 
     # If the quiet flag has been set, then we also disable the "warning"
     # level of the logging module. (E.g., when pydeep has not been installed,
@@ -232,7 +239,7 @@ def main() -> Optional[bool]:
     if args.url:
         if args.remote:
             if not HAVE_REQUESTS:
-                print((bold(red("Error")) + ": you need to install python-requests (`poetry run pip install requests`)"))
+                print((bold(red("Error")) + ": you need to install python-requests (`uv pip install requests`)"))
                 return False
 
             if args.ssl:
@@ -356,7 +363,7 @@ def main() -> Optional[bool]:
 
             if args.remote:
                 if not HAVE_REQUESTS:
-                    print((bold(red("Error")) + ": you need to install python-requests (`poetry run pip install requests`)"))
+                    print((bold(red("Error")) + ": you need to install python-requests (`uv pip install requests`)"))
                     return False
                 if args.ssl:
                     url = "https://{0}/apiv2/tasks/create/file/".format(args.remote)

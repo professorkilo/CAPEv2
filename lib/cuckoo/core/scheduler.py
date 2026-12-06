@@ -25,6 +25,7 @@ from lib.cuckoo.core.data.db_common import _utcnow_naive
 from lib.cuckoo.core.database import Database, _Database
 from lib.cuckoo.core.data.machines import Machine
 from lib.cuckoo.core.data.task import Task, TASK_FAILED_ANALYSIS, TASK_PENDING
+from lib.cuckoo.core.guest import GuestManager
 from lib.cuckoo.core.machinery_manager import MachineryManager
 
 log = logging.getLogger(__name__)
@@ -92,20 +93,36 @@ class Scheduler:
             for analysis in self.analysis_threads:
                 if not analysis.machine or not analysis.task or not analysis.task.started_on:
                     continue
+                if getattr(analysis, "stuck_vm_killed", False):
+                    continue
 
                 stuck_seconds = self.cfg.timeouts.get("stuck_seconds", 100)
                 vm_state = self.cfg.timeouts.get("vm_state", 100)
                 timeout = analysis.task.timeout or self.cfg.timeouts.default
-                max_runtime = timeout + self.cfg.timeouts.critical + stuck_seconds + vm_state
-                duration = (_utcnow_naive() - analysis.task.started_on).total_seconds()
+                guest_started_on = getattr(analysis, "guest_started_on", None)
+                if guest_started_on is not None:
+                    max_runtime = timeout + self.cfg.timeouts.critical + stuck_seconds
+                    duration = (_utcnow_naive() - guest_started_on).total_seconds()
+                else:
+                    upload_grace = 0
+                    binary_path = getattr(analysis, "binary", "") or getattr(analysis.task, "target", "")
+                    if binary_path:
+                        with contextlib.suppress(OSError):
+                            file_size = os.path.getsize(binary_path)
+                            upload_grace = GuestManager._upload_timeout(file_size)[1]
+                    max_runtime = timeout + self.cfg.timeouts.critical + stuck_seconds + vm_state + upload_grace
+                    duration = (_utcnow_naive() - analysis.task.started_on).total_seconds()
+
                 if duration > max_runtime:
-                    main_task_id = getattr(analysis, "main_task_id", None)
-                    if not main_task_id and hasattr(analysis.task, "get_attribute"):
-                        main_task_id = analysis.task.get_attribute("main_task_id")
-                    task_label = f"{analysis.task.id} ({main_task_id})" if main_task_id else str(analysis.task.id)
+                    analysis.stuck_vm_killed = True
+                    guest_manager = getattr(analysis, "guest_manager", None)
+                    if guest_manager is not None:
+                        with contextlib.suppress(Exception):
+                            guest_manager.stop()
+
                     log.warning(
                         "Task #%s has been running for %s seconds, which is longer than the configured timeout + critical timeout + 100s. Killing VM.",
-                        task_label,
+                        analysis.task.id,
                         duration,
                     )
 
@@ -114,22 +131,21 @@ class Scheduler:
                         frame = sys._current_frames().get(analysis.ident)
                         if frame:
                             stack_trace = "".join(traceback.format_stack(frame))
-                            log.warning("Stack trace of stuck thread (Task #%s):\n%s", task_label, stack_trace)
+                            log.warning("Stack trace of stuck thread (Task #%s):\n%s", analysis.task.id, stack_trace)
                         else:
-                            log.warning("Could not retrieve stack trace for thread %s (Task #%s)", analysis.ident, task_label)
+                            log.warning("Could not retrieve stack trace for thread %s (Task #%s)", analysis.ident, analysis.task.id)
                     except Exception:
-                        log.exception("Failed to log stack trace for stuck thread (Task #%s)", task_label)
+                        log.exception("Failed to log stack trace for stuck thread (Task #%s)", analysis.task.id)
 
                     try:
                         if analysis.machinery_manager and analysis.machine:
-                            with self.db.session.begin():
-                                analysis.machinery_manager.stop_machine(analysis.machine)
+                            analysis.machinery_manager.stop_machine(analysis.machine)
                     except Exception as e:
                         err_msg = str(e).lower()
                         if "already stopped" in err_msg or "domain is not running" in err_msg:
-                            log.info("Stuck VM for task #%s is already stopped: %s", task_label, e)
+                            log.info("Stuck VM for task #%s is already stopped: %s", analysis.task.id, e)
                         else:
-                            log.error("Failed to kill stuck VM for task #%s: %s", task_label, e)
+                            log.error("Failed to kill stuck VM for task #%s: %s", analysis.task.id, e)
 
         if self.loop_state == LoopState.STOPPING:
             # This blocks the main loop until the analyses are finished.
@@ -173,9 +189,7 @@ class Scheduler:
                     # There are no pending tasks so try again in 1 second.
                     return SchedulerCycleDelay.NO_PENDING_TASKS
 
-                main_task_id = task.get_attribute("main_task_id") if hasattr(task, "get_attribute") else None
-                task_label = f"{task.id} ({main_task_id})" if main_task_id else str(task.id)
-                log.info("Task #%s: Processing task", task_label)
+                log.info("Task #%i: Processing task", task.id)
                 self.total_analysis_count += 1
                 analysis_manager = AnalysisManager(
                     task,
@@ -227,82 +241,115 @@ class Scheduler:
 
         task: Optional[Task] = None
         machine: Optional[Machine] = None
-        # Cache available machine stats to avoid repeated DB queries within the loop.
-        available_tags_stats = self.get_available_machine_stats()
+        # Lazily computed only if a task is unserviceable, avoiding a DB query on every scheduler tick.
+        configured_machine_summary: Optional[str] = None
 
-        # Get the list of all pending tasks in the order that they should be processed.
-        for task_candidate in self.db.list_tasks(
-            status=TASK_PENDING,
-            order_by=(Task.priority.desc(), Task.added_on),
-            options_not_like="node=",
-            for_update=True,
-        ):
-            if task_candidate.category not in CATEGORIES_NEEDING_VM:
-                # This task can definitely be processed because it doesn't need a machine.
-                task = task_candidate
+        # Get the list of pending tasks in the order that they should be processed.
+        # Fetch in chunks to prevent locking the entire table and running out of memory.
+        chunk_size = 50
+        offset = 0
+
+        while True:
+            tasks_chunk = self.db.list_tasks(
+                status=TASK_PENDING,
+                order_by=(Task.priority.desc(), Task.added_on),
+                options_not_like="node=",
+                for_update=True,
+                limit=chunk_size,
+                offset=offset,
+            )
+
+            if not tasks_chunk:
                 break
 
-            try:
-                machine = self.machinery_manager.find_machine_to_service_task(task_candidate)
-            except CuckooUnserviceableTaskError:
-                requested_tags = ", ".join(tag.name for tag in task_candidate.tags)
-                main_task_id = task_candidate.get_attribute("main_task_id") if hasattr(task_candidate, "get_attribute") else None
-                task_label = f"{task_candidate.id} ({main_task_id})" if main_task_id else str(task_candidate.id)
-                log_message = (
-                    "Task #{task_id}: {status} unserviceable task because no matching machine could be found. "
-                    "Requested tags: '{tags}'. Available machine tags: {available}. "
-                    "Please check your machinery configuration."
-                )
+            failed_in_chunk = 0
+            for task_candidate in tasks_chunk:
+                if task_candidate.category not in CATEGORIES_NEEDING_VM:
+                    # This task can definitely be processed because it doesn't need a machine.
+                    task = task_candidate
+                    break
 
-
-                if self.cfg.cuckoo.fail_unserviceable:
+                try:
+                    machine = self.machinery_manager.find_machine_to_service_task(task_candidate)
+                except CuckooUnserviceableTaskError:
+                    if configured_machine_summary is None:
+                        configured_machine_summary = self._format_configured_machine_summary()
+                    requested = self._format_task_requirements(task_candidate)
+                    status = "Failing" if self.cfg.cuckoo.fail_unserviceable else "Unserviceable"
                     log.info(
-                        log_message.format(
-                            task_id=task_label,
-                            status="Failing",
-                            tags=requested_tags,
-                            available=available_tags_stats,
-                        )
+                        "Task #%s: %s unserviceable task because no matching machine could be found. "
+                        "Requested: %s. %s. Please check your machinery configuration.",
+                        task_candidate.id,
+                        status,
+                        requested,
+                        configured_machine_summary,
                     )
-                    self.db.set_status(task_candidate.id, TASK_FAILED_ANALYSIS)
-                else:
-                    log.info(
-                        log_message.format(
-                            task_id=task_label,
-                            status="Unserviceable",
-                            tags=requested_tags,
-                            available=available_tags_stats,
-                        )
-                    )
-                continue
+                    if self.cfg.cuckoo.fail_unserviceable:
+                        self.db.set_status(task_candidate.id, TASK_FAILED_ANALYSIS)
+                        failed_in_chunk += 1
+                    continue
 
-            if machine:
-                task = task_candidate
+                if machine:
+                    task = task_candidate
+                    break
+
+            if task or len(tasks_chunk) < chunk_size:
                 break
+
+            offset += len(tasks_chunk) - failed_in_chunk
 
         return task, machine
 
-    def get_available_machine_stats(self) -> DefaultDict[str, int]:
-        available_machine_stats = defaultdict(int)
-        for machine in self.db.get_available_machines():
-            for tag in machine.tags:
-                if tag:
-                    available_machine_stats[tag.name] += 1
-            if machine.platform:
-                available_machine_stats[machine.platform] += 1
+    @staticmethod
+    def _collect_machine_stats(machines) -> DefaultDict[str, int]:
+        stats: DefaultDict[str, int] = defaultdict(int)
+        for machine in machines:
+            attrs = {tag.name for tag in (getattr(machine, "tags", None) or ()) if tag and getattr(tag, "name", None)}
+            if getattr(machine, "platform", None):
+                attrs.add(machine.platform)
+            if getattr(machine, "arch", None):
+                attrs.add(machine.arch)
+            for attr in attrs:
+                stats[attr] += 1
+        return stats
 
-        return available_machine_stats
+    def _format_task_requirements(self, task_candidate: Task) -> str:
+        parts = []
+        machine_req = getattr(task_candidate, "machine", None)
+        if machine_req:
+            parts.append(f"machine='{machine_req}'")
+        platform_req = getattr(task_candidate, "platform", None)
+        if platform_req:
+            parts.append(f"platform='{platform_req}'")
+        package_req = getattr(task_candidate, "package", None)
+        if package_req:
+            req_fn = getattr(self.db, "_package_vm_requires_check", None)
+            os_tags = req_fn(package_req) if callable(req_fn) else []
+            if os_tags:
+                parts.append(f"package='{package_req}' (requires any of: {', '.join(os_tags)})")
+            else:
+                parts.append(f"package='{package_req}'")
+        requested_tags = ", ".join(
+            tag.name for tag in (getattr(task_candidate, "tags", None) or ()) if tag and getattr(tag, "name", None)
+        )
+        parts.append(f"tags='{requested_tags}'")
+        return ", ".join(parts)
+
+    def _format_configured_machine_summary(self) -> str:
+        list_machines = getattr(self.db, "list_machines", None)
+        machines = list_machines(include_reserved=True) if callable(list_machines) else self.db.get_available_machines()
+        total = len(machines)
+        available = sum(1 for m in machines if not getattr(m, "locked", False))
+        reserved = sum(1 for m in machines if getattr(m, "reserved", False))
+        stats = dict(sorted(self._collect_machine_stats(machines).items()))
+        reserved_info = f", {reserved} reserved" if reserved else ""
+        return f"Configured machines ({total} total, {available} available{reserved_info}): {stats}"
+
+    def get_available_machine_stats(self) -> DefaultDict[str, int]:
+        return self._collect_machine_stats(self.db.get_available_machines())
 
     def get_locked_machine_stats(self) -> DefaultDict[str, int]:
-        locked_machine_stats = defaultdict(int)
-        for machine in self.db.list_machines(locked=True):
-            for tag in machine.tags:
-                if tag:
-                    locked_machine_stats[tag.name] += 1
-            if machine.platform:
-                locked_machine_stats[machine.platform] += 1
-
-        return locked_machine_stats
+        return self._collect_machine_stats(self.db.list_machines(locked=True))
 
     def get_pending_task_stats(self) -> DefaultDict[str, int]:
         pending_task_stats = defaultdict(int)
@@ -344,14 +391,8 @@ class Scheduler:
     def shutdown_machinery(self):
         """Shutdown machine manager (used to kill machines that still alive)."""
         if self.machinery_manager:
-            # Reset any leftover transaction state so begin() doesn't fail.
             try:
-                self.db.session.rollback()
-            except Exception:
-                pass
-            try:
-                with self.db.session.begin():
-                    self.machinery_manager.machinery.shutdown()
+                self.machinery_manager.machinery.shutdown()
             except Exception:
                 log.exception("Failed to shut down machinery cleanly")
 
@@ -375,8 +416,7 @@ class Scheduler:
     def start(self):
         """Start scheduler."""
         if self.machinery_manager:
-            with self.db.session.begin():
-                self.machinery_manager.initialize_machinery()
+            self.machinery_manager.initialize_machinery()
 
         # Message queue with threads to transmit exceptions (used as IPC).
         error_queue = queue.Queue()

@@ -17,7 +17,10 @@ if __name__ == "__main__":
         "-tr", "--time-range", help="Time range can be specified as: 1d, 22h, 55m, etc", action="store", required=False
     )
     parser.add_argument(
-        "--clean", help="Remove all tasks and samples and their associated data", action="store_true", required=False
+        "--clean",
+        help="Remove all tasks, samples, logs, and storage, and recreate the empty database schema (restart CAPE services afterward)",
+        action="store_true",
+        required=False,
     )
     parser.add_argument("--failed-clean", help="Remove all tasks marked as failed", action="store_true", required=False)
     parser.add_argument("--banned-clean", help="Remove all tasks marked as banned", action="store_true", required=False)
@@ -61,6 +64,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--delete-binaries-items-older-than",
         help="Remove all items in binaries folder older than time range",
+        required=False,
+    )
+    parser.add_argument(
+        "--delete-files-items-older-than",
+        help="Remove all unreferenced items in files folder older than time range",
         required=False,
     )
     parser.add_argument(

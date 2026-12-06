@@ -6,6 +6,7 @@ After=cape-rooter.service
 
 [Service]
 Type=exec
+SyslogIdentifier=cape-processor
 WorkingDirectory=/opt/CAPEv2
 # Default configuration via environment variables
 Environment=CAPE_PROCESSING_TIMEOUT=900
@@ -23,7 +24,7 @@ Environment=CAPE_ID=auto
 EnvironmentFile=-/opt/CAPEv2/conf/cape-processor.env
 EnvironmentFile=-/opt/CAPEv2/custom/conf/cape-processor.env
 
-ExecStart=/etc/poetry/bin/poetry run python utils/process.py
+ExecStart=/usr/local/bin/uv run --no-sync python utils/process.py
 User=cape
 Group=cape
 Restart=always

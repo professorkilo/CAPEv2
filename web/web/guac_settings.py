@@ -24,15 +24,31 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 try:
     from .secret_key import SECRET_KEY  # noqa: F401
 except ImportError:
+    from contextlib import suppress
+    import importlib
+
     SETTINGS_DIR = os.path.abspath(os.path.dirname(__file__))
     # Using the same generation schema of Django startproject.
     from django.utils.crypto import get_random_string
 
     key = get_random_string(50, "abcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*(-_=+)")
 
-    # Write secret_key.py
-    _ = Path(os.path.join(SETTINGS_DIR, "secret_key.py")).write_text(f'SECRET_KEY = "{key}"')
+    # Write secret_key.py atomically so concurrent multi-worker boots share one key.
+    secret_key_path = os.path.join(SETTINGS_DIR, "secret_key.py")
+    tmp_secret_key_path = os.path.join(SETTINGS_DIR, f".secret_key.{os.getpid()}.tmp")
+    try:
+        fd = os.open(tmp_secret_key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f'SECRET_KEY = "{key}"\n')
+        try:
+            os.link(tmp_secret_key_path, secret_key_path)
+        except FileExistsError:
+            pass
+    finally:
+        with suppress(OSError):
+            os.unlink(tmp_secret_key_path)
 
+    importlib.invalidate_caches()
     # Reload key.
     from .secret_key import SECRET_KEY  # noqa: F401
 
@@ -65,12 +81,12 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    "web.middleware.DBTransactionMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     # AuthenticationMiddleware populates request.user from the session. guac/views.py's index
-    # gates the live-VM tunnel on request.user — login_required (when WEB_AUTHENTICATION is on)
-    # AND, under multitenancy, can_manage_task(request.user, task). Without this middleware
-    # request.user does not exist and every /guac/ request 500s ('ASGIRequest' object has no
-    # attribute 'user'); it must sit AFTER SessionMiddleware (it reads the session).
+    # gates the live-VM tunnel on request.user (when WEB_AUTHENTICATION is on). Without this
+    # middleware request.user does not exist and every /guac/ request 500s ('ASGIRequest' object
+    # has no attribute 'user'); it must sit AFTER SessionMiddleware (it reads the session).
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -167,12 +183,6 @@ logging.config.dictConfig(
                 "formatter": "default",
                 "maxBytes": 1024 * 1024 * 100,  # 100 mb
             },
-            "gunicorn": {
-                "class": "logging.handlers.RotatingFileHandler",
-                "formatter": "default",
-                "filename": BASE_DIR / "gunicorn.log",
-                "maxBytes": 1024 * 1024 * 100,  # 100 mb
-            },
             "django.server": DEFAULT_LOGGING["handlers"]["django.server"],
         },
         "loggers": {
@@ -195,11 +205,6 @@ logging.config.dictConfig(
                 "level": LOG_LEVEL,
                 "propagate": False,
             },
-            "gunicorn.errors": {
-                "level": LOG_LEVEL,
-                "handlers": ["gunicorn"],
-                "propagate": True,
-            },
             "django.server": DEFAULT_LOGGING["loggers"]["django.server"],
         },
     }
@@ -209,7 +214,19 @@ logging.config.dictConfig(
 _db = init_database(exists_ok=True)
 
 # Create guac_sessions table if guacamole is enabled
-if _CapeConfig("web").guacamole.get("vnc_console_enabled", False):
+_guac_cfg = _CapeConfig("web").guacamole
+if _guac_cfg.get("enabled", False) or _guac_cfg.get("vnc_console_enabled", False):
     from lib.cuckoo.core.data.guac_session import GuacSession  # noqa: F401
     from lib.cuckoo.core.data.db_common import Base
     Base.metadata.create_all(_db.engine)
+
+# guac-web is a separate ASGI process with its own settings: apply the same tenancy layer
+# (task-scoped console access, admin-only direct VNC) as the main web app.
+from lib.cuckoo.common.hooks import bootstrap_tenancy  # noqa: E402
+
+# guac-web does not load the main web's auth backends (OIDC sessions resolve to AnonymousUser
+# in AuthenticationMiddleware); let the tenancy middleware resolve users the way the guac views do.
+TENANCY_REQUEST_USER_RESOLVER = "guac.channels_auth.resolve_request_user"
+
+bootstrap_tenancy(_CapeConfig("cuckoo"), settings_globals=globals())
+

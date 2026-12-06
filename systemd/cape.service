@@ -5,8 +5,9 @@ Wants=cape-rooter.service
 After=cape-rooter.service
 
 [Service]
+SyslogIdentifier=cape
 WorkingDirectory=/opt/CAPEv2/
-ExecStart=/etc/poetry/bin/poetry run python cuckoo.py
+ExecStart=/usr/local/bin/uv run --no-sync python cuckoo.py
 User=cape
 Group=cape
 Restart=always

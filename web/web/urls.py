@@ -5,10 +5,9 @@
 from analysis import views as analysis_views
 from dashboard import views as dashboard_views
 from django.conf import settings
-from django.conf.urls import include
 
 # from django.contrib.auth import views as auth_views
-from django.urls import path, re_path
+from django.urls import include, path, re_path
 from django.views.generic.base import TemplateView
 
 if settings.NOCAPTCHA:
@@ -48,11 +47,11 @@ urlpatterns = [
     re_path(r"^compare/", include(compare)),
     re_path(r"^submit/", include(submission)),
     re_path(r"^apiv2/", include(apiv2)),
-    re_path(r"^file/(?P<category>\w+)/(?P<task_id>\d+)/(?P<dlfile>\w+)/$", analysis_views.file, name="file"),
+    re_path(r"^file/(?P<category>[\w\.]+)/(?P<task_id>\d+)/(?P<dlfile>\w+)/$", analysis_views.file, name="file"),
     re_path(
-        r"^vtupload/(?P<category>\w+)/(?P<task_id>\d+)/(?P<filename>.+)/(?P<dlfile>\w+)/$", analysis_views.vtupload, name="vtupload"
+        r"^vtupload/(?P<category>[\w\.]+)/(?P<task_id>\d+)/(?P<filename>.+)/(?P<dlfile>\w+)/$", analysis_views.vtupload, name="vtupload"
     ),
-    re_path(r"^filereport/(?P<task_id>\w+)/(?P<category>\w+)/$", analysis_views.filereport, name="filereport"),
+    re_path(r"^filereport/(?P<task_id>\w+)/(?P<category>[\w\.]+)/$", analysis_views.filereport, name="filereport"),
     re_path(r"^full_memory/(?P<analysis_number>\w+)/$", analysis_views.full_memory_dump_file, name="full_memory_dump_file"),
     re_path(
         r"^full_memory_strings/(?P<analysis_number>\w+)/$", analysis_views.full_memory_dump_strings, name="full_memory_dump_strings"

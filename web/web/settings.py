@@ -38,6 +38,7 @@ pro_cfg = Config("processing")
 REPROCESS_TASKS = web_cfg.general.reprocess_tasks
 REPROCESS_FAILED_PROCESSING = web_cfg.general.reprocess_failed_processing
 HUNT_ENABLED = getattr(web_cfg, "hunt", {}).get("enabled", False)
+EDITABLE_TABLES = getattr(web_cfg, "editable_tables", {}).get("enabled", False)
 # CSRF TRUSTED ORIGINS
 # For requests that include the Origin header, Django's CSRF protection
 # requires that header match the origin present in the Host header.
@@ -115,9 +116,7 @@ SITE_ID = 1
 # to load the internationalization machinery.
 USE_I18N = True
 
-# Deprecated in Django 5.0
-# If you set this to False, Django will not format dates, numbers and calendars according to the current locale.
-USE_L10N = True
+# Removed in Django 5.0 (localized formatting is always enabled).
 
 # Disabling time zone support and using local time for web interface and storage.
 # https://docs.djangoproject.com/en/4.0/topics/i18n/
@@ -131,15 +130,30 @@ USE_TZ = True
 try:
     from .secret_key import SECRET_KEY  # noqa: F401
 except ImportError:
+    import importlib
+
     SETTINGS_DIR = os.path.abspath(os.path.dirname(__file__))
     # Using the same generation schema of Django startproject.
     from django.utils.crypto import get_random_string
 
     key = get_random_string(50, "abcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*(-_=+)")
 
-    # Write secret_key.py
-    _ = Path(os.path.join(SETTINGS_DIR, "secret_key.py")).write_text(f'SECRET_KEY = "{key}"')
+    # Write secret_key.py atomically so concurrent multi-worker boots share one key.
+    secret_key_path = os.path.join(SETTINGS_DIR, "secret_key.py")
+    tmp_secret_key_path = os.path.join(SETTINGS_DIR, f".secret_key.{os.getpid()}.tmp")
+    try:
+        fd = os.open(tmp_secret_key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f'SECRET_KEY = "{key}"\n')
+        try:
+            os.link(tmp_secret_key_path, secret_key_path)
+        except FileExistsError:
+            pass
+    finally:
+        with suppress(OSError):
+            os.unlink(tmp_secret_key_path)
 
+    importlib.invalidate_caches()
     # Reload key.
     from .secret_key import SECRET_KEY  # noqa: F401
 
@@ -156,9 +170,9 @@ MEDIA_URL = ""
 # Don't put anything in this directory yourself; store your static files
 # in apps' "static/" subdirectories and in STATICFILES_DIRS.
 # Example: "/home/media/media.lawrence.com/static/"
-# When NGINX is as reverse proxy you need to put next line in local_settings.py
-# python manage.py collectstatic
-STATIC_ROOT = ""
+# `manage.py collectstatic` populates this directory with both web/static/
+# and Django app assets (admin, DRF, etc.) for Granian/Nginx serving.
+STATIC_ROOT = os.path.join(BASE_DIR, "static_collected")
 
 
 # URL prefix for static files.
@@ -166,7 +180,7 @@ STATIC_ROOT = ""
 STATIC_URL = "/static/"
 
 # Additional locations of static files
-STATICFILES_DIRS = (os.path.join(Path.cwd(), "static"),)
+STATICFILES_DIRS = (os.path.join(BASE_DIR, "static"),)
 
 # List of finder classes that know how to find static files in
 # various locations.
@@ -198,6 +212,7 @@ TEMPLATES = [
                 # Surfaces `may_manage_apikeys` for the API Keys link in the user dropdown.
                 "apikey.context_processors.apikey_access",
                 "guac.context_processors.guac_vnc_console",
+                "web.context_processors.cape_version",
             ],
             "loaders": [
                 "django.template.loaders.filesystem.Loader",
@@ -230,7 +245,6 @@ MIDDLEWARE = [
 OTP_TOTP_ISSUER = "CAPE Sandbox"
 
 # Header/protection related
-SECURE_BROWSER_XSS_FILTER = True
 X_FRAME_OPTIONS = "DENY"
 
 ROOT_URLCONF = "web.urls"
@@ -241,7 +255,6 @@ WSGI_APPLICATION = "web.wsgi.application"
 ASGI_APPLICATION = "web.asgi.application"
 
 INSTALLED_APPS = [
-    "daphne",
     "channels",
     "guac",
     "django.contrib.auth",
@@ -314,25 +327,6 @@ if OIDC_CFG is not None and OIDC_CFG.get("enabled", False):
         ],
     }
 
-
-def _users_app_present() -> bool:
-    """True iff the multi-tenant `users` app is deployed (its package dir exists).
-
-    The MT layer is import-optional: an upstream / central-only build simply omits
-    web/users/. This (drop the app from INSTALLED_APPS) and the tenancy_optional facades
-    (ImportError -> see-all) key off the SAME presence signal, so there is ONE source of
-    truth — no separate env flag that could diverge from the import-availability the facades
-    actually see (which previously left a flag-set-but-files-present build hitting non-migrated
-    tables). To run single-tenant WITH the files present, use `[multitenancy] enabled = no`
-    (the existing runtime toggle), not app removal.
-    """
-    return (BASE_DIR / "users").is_dir()
-
-
-# Drop the optional MT `users` app (and its migrations) when its package isn't deployed.
-if not _users_app_present():
-    INSTALLED_APPS = [a for a in INSTALLED_APPS if a != "users"]
-
 AUDIT_FRAMEWORK = web_cfg.audit_framework.get("enabled", False)
 
 if api_cfg.api.token_auth_enabled:
@@ -402,19 +396,43 @@ SETTINGS_EXPORT = [
     "REPROCESS_TASKS",
     "REPROCESS_FAILED_PROCESSING",
     "AUDIT_FRAMEWORK",
-    "HUNT_ENABLED"
+    "HUNT_ENABLED",
+    "EDITABLE_TABLES",
 ]
 
-EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
-if web_cfg.registration.get("email_confirmation", False):
-    EMAIL_HOST = web_cfg.registration.get("email_host", False)
-    EMAIL_HOST_USER = web_cfg.registration.get("email_user", False)
-    EMAIL_HOST_PASSWORD = web_cfg.registration.get("email_password", False)
-    EMAIL_PORT = web_cfg.registration.get("email_port", 465)
-    EMAIL_TLS_SSL = web_cfg.registration.get("use_tls", False)
-    EMAIL_USE_SSL = web_cfg.registration.get("use_ssl", False)
-    SERVER_EMAIL = EMAIL_HOST_USER
-    DEFAULT_FROM_EMAIL = EMAIL_HOST_USER
+import django
+
+if django.VERSION >= (6, 1):
+    _mailer_options = {"host": "localhost", "port": 25}
+    if web_cfg.registration.get("email_confirmation", False):
+        _email_user = web_cfg.registration.get("email_user", "") or ""
+        _mailer_options = {
+            "host": web_cfg.registration.get("email_host", "") or "localhost",
+            "username": _email_user,
+            "password": web_cfg.registration.get("email_password", "") or "",
+            "port": web_cfg.registration.get("email_port", 465),
+            "use_tls": bool(web_cfg.registration.get("use_tls", False)),
+            "use_ssl": bool(web_cfg.registration.get("use_ssl", False)),
+        }
+        SERVER_EMAIL = _email_user
+        DEFAULT_FROM_EMAIL = _email_user
+    MAILERS = {
+        "default": {
+            "BACKEND": "django.core.mail.backends.smtp.EmailBackend",
+            "OPTIONS": _mailer_options,
+        }
+    }
+else:
+    EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+    if web_cfg.registration.get("email_confirmation", False):
+        EMAIL_HOST = web_cfg.registration.get("email_host", False)
+        EMAIL_HOST_USER = web_cfg.registration.get("email_user", False)
+        EMAIL_HOST_PASSWORD = web_cfg.registration.get("email_password", False)
+        EMAIL_PORT = web_cfg.registration.get("email_port", 465)
+        EMAIL_TLS_SSL = web_cfg.registration.get("use_tls", False)
+        EMAIL_USE_SSL = web_cfg.registration.get("use_ssl", False)
+        SERVER_EMAIL = EMAIL_HOST_USER
+        DEFAULT_FROM_EMAIL = EMAIL_HOST_USER
 
 SITE_ID = 1
 
@@ -426,7 +444,13 @@ else:
     ACCOUNT_EMAIL_VERIFICATION = "none"
     SOCIALACCOUNT_EMAIL_VERIFICATION = ACCOUNT_EMAIL_VERIFICATION
 
-ACCOUNT_EMAIL_REQUIRED = web_cfg.registration.get("email_required", False)
+_email_signup_field = (
+    "email*"
+    if (web_cfg.registration.get("email_required", False) or web_cfg.registration.get("email_confirmation", False))
+    else "email"
+)
+ACCOUNT_LOGIN_METHODS = {"username"}
+ACCOUNT_SIGNUP_FIELDS = ["username*", _email_signup_field, "password1*", "password2*"]
 ACCOUNT_EMAIL_SUBJECT_PREFIX = web_cfg.registration.get("email_prefix_subject", False)
 ACCOUNT_RATE_LIMITS = {"login_failed": "3/m"}
 LOGIN_REDIRECT_URL = "/"
@@ -474,14 +498,29 @@ LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
     "filters": {"require_debug_false": {"()": "django.utils.log.RequireDebugFalse"}},
+    "formatters": {
+        "cape_web": {
+            "format": "[%(asctime)s] [%(levelname)s] %(name)s: %(message)s",
+        },
+    },
     "handlers": {
-        "mail_admins": {"level": "ERROR", "filters": ["require_debug_false"], "class": "django.utils.log.AdminEmailHandler"}
+        "console": {
+            "level": "INFO",
+            "class": "logging.StreamHandler",
+            "formatter": "cape_web",
+        },
+        "mail_admins": {"level": "ERROR", "filters": ["require_debug_false"], "class": "django.utils.log.AdminEmailHandler"},
     },
     "loggers": {
         "django.request": {
-            "handlers": ["mail_admins"],
+            "handlers": ["console", "mail_admins"],
             "level": "ERROR",
-            "propagate": True,
+            "propagate": False,
+        },
+        "django.security": {
+            "handlers": ["console"],
+            "level": "WARNING",
+            "propagate": False,
         },
     },
 }
@@ -495,7 +534,7 @@ SILENCED_SYSTEM_CHECKS = [
 ALLOWED_HOSTS = ["*"]
 
 # Reverse-proxy TLS termination: when nginx terminates HTTPS and forwards plain
-# HTTP to gunicorn/daphne, Django must be told via X-Forwarded-Proto that the
+# HTTP to granian, Django must be told via X-Forwarded-Proto that the
 # original request was HTTPS — otherwise request.is_secure() is False and the
 # absolute OIDC redirect_uri django-allauth builds comes out as http://…, which
 # the IdP rejects. Requires `proxy_set_header X-Forwarded-Proto $scheme;` in nginx.
@@ -534,11 +573,22 @@ except NameError:
     with suppress(ImportError):
         from .local_settings import *  # noqa: F403
 
+from lib.cuckoo.common.hooks import bootstrap_tenancy  # noqa: E402
+
+bootstrap_tenancy(Config("cuckoo"), settings_globals=globals())
+
 from lib.cuckoo.core.database import init_database
 
 init_database()
 
-# Prevent Django's auto-reloader from watching/reloading when files inside workers/ folder change
+# Prevent Django's and Werkzeug's auto-reloader from scanning/watching files inside workers/ folder
+RUNSERVER_PLUS_EXCLUDE_PATTERNS = [*globals().get("RUNSERVER_PLUS_EXCLUDE_PATTERNS", []), "*/workers/*"]
+
+with suppress(ImportError):
+    from werkzeug import _reloader
+
+    _reloader._ignore_common_dirs.add("workers")
+
 from django.dispatch import receiver
 from django.utils.autoreload import file_changed
 

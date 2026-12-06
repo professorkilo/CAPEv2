@@ -9,6 +9,7 @@ import os
 import pathlib
 import random
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -25,8 +26,20 @@ import requests
 
 import agent
 
+
+def _pick_test_port(host: str, preferred: int = 8000) -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, preferred))
+            return preferred
+        except OSError:
+            sock.bind((host, 0))
+            return sock.getsockname()[1]
+
+
 HOST = "127.0.0.1"
-PORT = 8000
+PORT = _pick_test_port(HOST)
 BASE_URL = f"http://{HOST}:{PORT}"
 
 DIRPATH = os.path.join(tempfile.gettempdir(), str(uuid.uuid4()))
@@ -210,16 +223,20 @@ class TestAgent:
             assert r.json()["message"] == "Quit the CAPE Agent"
         except requests.exceptions.ConnectionError:
             pass
-        shutil.rmtree(DIRPATH, ignore_errors=True)
+        finally:
+            shutil.rmtree(DIRPATH, ignore_errors=True)
+            if self.agent_process is not None:
+                if sys.platform == "win32":
+                    # shutdown will hang on win32 without this
+                    self.agent_process.terminate()
+
+                # Ensure agent process completes; release resources.
+                self.agent_process.join(timeout=5.0)
+                if self.agent_process.is_alive():
+                    self.agent_process.terminate()
+                    self.agent_process.join(timeout=2.0)
+                self.agent_process.close()
         assert not os.path.isdir(DIRPATH)
-
-        if sys.platform == "win32":
-            # shutdown will hang on win32 without this
-            self.agent_process.terminate()
-
-        # Ensure agent process completes; release resources.
-        self.agent_process.join()
-        self.agent_process.close()
 
     @staticmethod
     def non_existent_directory():
@@ -470,6 +487,42 @@ class TestAgent:
         js = self.post_form("store", form, 500, files=upload_file)
         assert js["message"].startswith("Error storing file")
 
+    def test_store_large_binary_spills_to_tempfile_and_preserves_bytes(self):
+        """Ensure payloads larger than the in-memory limit stream cleanly without corruption."""
+        block = b"#!/bin/sh\r\necho start\npayload\r\x00\xff--not-a-boundary\r\n"
+        payload = (block * 48000)[: int(2.2 * 1024 * 1024)] + b"\r"
+        dest_path = os.path.join(DIRPATH, make_temp_name() + ".run")
+
+        js = self.post_form(
+            "store",
+            {"filepath": dest_path},
+            files={"file": ("sample.bin", payload, "application/octet-stream")},
+        )
+        assert js["message"] == "Successfully stored file"
+        with open(dest_path, "rb") as stored_fp:
+            assert stored_fp.read() == payload
+
+    def test_store_rejects_truncated_multipart_body(self):
+        """Ensure an incomplete multipart body returns 400 and does not write a partial file."""
+        dest_path = os.path.join(DIRPATH, make_temp_name() + ".trunc")
+        boundary = "----capeTestBoundary9911"
+        partial_body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="filepath"\r\n\r\n'
+            f"{dest_path}\r\n"
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="sample.bin"\r\n'
+            f"Content-Type: application/octet-stream\r\n\r\n"
+        ).encode("utf-8") + (b"A" * 4096)
+
+        r = requests.post(
+            f"{BASE_URL}/store",
+            data=partial_body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        assert r.status_code == 400
+        assert not os.path.exists(dest_path)
+
     def test_retrieve(self):
         """Create a file, then try to retrieve it."""
         first_line = make_temp_name()
@@ -524,6 +577,25 @@ class TestAgent:
         assert self.file_contains(expected_path, file_contents)
 
         # todo should I check the filesytem for the file?
+
+    def test_extract_large_zip_spills_to_tempfile(self):
+        """Ensure zip uploads larger than 1 MiB extract cleanly from TemporaryFile."""
+        file_dir = make_temp_name()
+        file_name = make_temp_name() + ".bin"
+        payload = os.urandom(1200 * 1024)
+        zfile = io.BytesIO()
+        with zipfile.ZipFile(zfile, "w", zipfile.ZIP_STORED) as zf:
+            zf.writestr(os.path.join(file_dir, file_name), payload)
+
+        js = self.post_form(
+            "extract",
+            {"dirpath": DIRPATH},
+            files={"zipfile": ("analyzer.zip", zfile.getvalue())},
+        )
+        assert js["message"] == "Successfully extracted zip file"
+        expected_path = os.path.join(DIRPATH, file_dir, file_name)
+        with open(expected_path, "rb") as extracted_fp:
+            assert extracted_fp.read() == payload
 
     def test_extract_invalid(self):
         form = {"dirpath": DIRPATH}
@@ -808,3 +880,380 @@ class TestBrowserExtension:
         assert self.post(monkeypatch, "[]").status_code == 200
         assert len(calls) == 2
         assert pathlib.Path(agent.AGENT_BROWSER_EXT_PATH).read_text(encoding="utf-8") == "[]"
+
+
+class TestMultipartStreamParser:
+    """Unit tests for chunk-split boundaries, false boundary prefixes, and tempfile cleanup."""
+
+    def test_chunk_split_boundaries_and_false_prefixes(self):
+        boundary = b"boundary-7f3a9c"
+        payload = (
+            b"\x00\r\n--boundary-7f3a9cNOT_A_BOUNDARY\r\n"
+            + b"line1\r\nline2\nline3\r"
+            + (b"X" * 200)
+            + b"\r"
+        )
+        raw = (
+            b"--" + boundary + b"\r\n"
+            b'Content-Disposition: form-data; name="filepath"\r\n\r\n'
+            b"/tmp/sample.run\r\n"
+            b"--" + boundary + b"\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="sample.bin"\r\n'
+            b"Content-Type: application/octet-stream\r\n\r\n"
+            + payload
+            + b"\r\n--" + boundary + b"--\r\n"
+        )
+        reader = agent._BoundedReader(io.BytesIO(raw), len(raw))
+        # Tiny chunk_size (11 bytes) forces every boundary across multiple read() calls;
+        # spool_max_bytes=64 forces _PartFileSink to spill from BytesIO to TemporaryFile.
+        form, files = agent._parse_multipart_stream(
+            reader,
+            boundary,
+            chunk_size=11,
+            spool_max_bytes=64,
+        )
+        try:
+            assert form == {"filepath": "/tmp/sample.run"}
+            assert "file" in files
+            assert not isinstance(files["file"], io.BytesIO)
+            assert files["file"].read() == payload
+            assert reader.remaining == 0
+        finally:
+            for fp in files.values():
+                fp.close()
+
+    def test_aborted_stream_closes_spilled_tempfiles(self, monkeypatch):
+        created_files = []
+        real_spilled = agent._SpilledTempFile
+
+        def tracking_spilled(*args, **kwargs):
+            fp = real_spilled(*args, **kwargs)
+            created_files.append(fp)
+            return fp
+
+        monkeypatch.setattr(agent, "_SpilledTempFile", tracking_spilled)
+
+        boundary = b"bndry123"
+        truncated = (
+            b"--" + boundary + b"\r\n"
+            b'Content-Disposition: form-data; name="first"; filename="a.bin"\r\n\r\n'
+            + (b"A" * 128)
+            + b"\r\n--" + boundary + b"\r\n"
+            b'Content-Disposition: form-data; name="second"; filename="b.bin"\r\n\r\n'
+            + (b"B" * 128)
+            # Missing closing boundary
+        )
+        reader = agent._BoundedReader(io.BytesIO(truncated), len(truncated))
+        with pytest.raises(agent._FormParseError):
+            agent._parse_multipart_stream(reader, boundary, chunk_size=17, spool_max_bytes=32)
+
+        assert len(created_files) == 2
+        assert all(fp.closed for fp in created_files)
+        assert all(not os.path.exists(fp.name) for fp in created_files)
+
+    def test_do_store_moves_spilled_tempfile_without_second_copy(self, tmp_path, monkeypatch):
+        sink = agent._PartFileSink(max_mem_bytes=16)
+        payload = b"Z" * 64
+        sink.write(payload)
+        spilled = sink.finish()
+        temp_path = spilled.name
+        assert os.path.exists(temp_path)
+
+        dest_path = tmp_path / "stored" / "sample.run"
+        monkeypatch.setattr(agent.request, "form", {"filepath": str(dest_path)})
+        monkeypatch.setattr(agent.request, "files", {"file": spilled})
+        try:
+            resp = agent.do_store()
+            assert resp.status_code == 200
+            assert dest_path.read_bytes() == payload
+            assert not os.path.exists(temp_path)
+        finally:
+            spilled.close()
+        assert dest_path.read_bytes() == payload
+
+
+class TestServerResilienceAndConcurrency:
+    """Tests for TCP listen backlog, thread-local request isolation, and disconnect suppression."""
+
+    def test_agent_tcp_server_config_and_disconnect_handling(self):
+        assert agent._AgentTCPServer.request_queue_size >= 128
+        assert agent._AgentTCPServer.daemon_threads is True
+        assert agent._AgentTCPServer.allow_reuse_address is True
+
+        srv = agent.MiniHTTPServer()
+
+        @srv.route("/status")
+        def _status():
+            return agent.json_success("Analysis status", status="running")
+
+        handler_obj = mock.MagicMock()
+        handler_obj.path = "/status"
+        handler_obj.command = "GET"
+        handler_obj.wfile.write.side_effect = ConnectionResetError(104, "Connection reset by peer")
+
+        agent.request.client_ip = "127.0.0.1"
+        agent.request.method = "GET"
+        # Should suppress ConnectionResetError without raising
+        srv.handle(handler_obj)
+
+    def test_request_context_thread_local_isolation(self, monkeypatch):
+        import threading
+
+        monkeypatch.setitem(agent.state, "client_ip", "192.168.122.1")
+        monkeypatch.setitem(agent.state, "status", agent.Status.RUNNING)
+        monkeypatch.setitem(agent.state, "description", "")
+        monkeypatch.setitem(agent.state, "async_subprocess", None)
+
+        barrier = threading.Barrier(2)
+        results: dict = {}
+
+        def host_get_status():
+            agent.request.client_ip = "192.168.122.1"
+            agent.request.method = "GET"
+            agent.request.form = {}
+            barrier.wait(timeout=5)
+            # Even after loopback thread mutates agent.request on its own thread,
+            # this thread must still see client_ip == "192.168.122.1" and method == "GET".
+            allowed = agent.app.is_client_allowed("/status", agent.request.method)
+            resp = agent.get_status()
+            results["host_allowed"] = allowed
+            results["host_status_code"] = resp.status_code
+
+        def local_post_browser_ext():
+            agent.request.client_ip = "127.0.0.1"
+            agent.request.method = "POST"
+            agent.request.form = {"status": "complete", "description": "done"}
+            barrier.wait(timeout=5)
+            allowed = agent.app.is_client_allowed("/status", agent.request.method)
+            resp = agent.put_status()
+            results["local_allowed"] = allowed
+            results["local_status_code"] = resp.status_code
+
+        t1 = threading.Thread(target=host_get_status)
+        t2 = threading.Thread(target=local_post_browser_ext)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+
+        assert results["host_allowed"] is True
+        assert results["host_status_code"] == 200
+        assert results["local_allowed"] is True
+        assert results["local_status_code"] == 200
+        assert agent.state["status"] == agent.Status.COMPLETE
+
+    def test_shutdown_uses_public_server_shutdown_api(self):
+        import threading
+
+        srv = agent.MiniHTTPServer()
+        shutdown_called = threading.Event()
+        fake_server = mock.MagicMock()
+        fake_server.shutdown.side_effect = shutdown_called.set
+        srv.s = fake_server
+
+        @srv.route("/kill")
+        def _kill():
+            srv.shutdown()
+            return agent.json_success("Quit the CAPE Agent")
+
+        handler_obj = mock.MagicMock()
+        handler_obj.path = "/kill"
+        handler_obj.command = "GET"
+
+        agent.request.client_ip = "127.0.0.1"
+        agent.request.method = "GET"
+        srv.handle(handler_obj)
+
+        assert shutdown_called.wait(timeout=5.0)
+        fake_server.shutdown.assert_called_once_with()
+        assert handler_obj.close_connection is True
+        assert not hasattr(fake_server, "_BaseServer__shutdown_request") or not isinstance(
+            fake_server.__dict__.get("_BaseServer__shutdown_request"), bool
+        )
+
+    def test_mini_http_server_is_picklable_for_spawn_and_forkserver(self):
+        import pickle
+
+        restored = pickle.loads(pickle.dumps(agent.app))
+        assert isinstance(restored, agent.MiniHTTPServer)
+
+    def test_multipart_boundary_lwsp_crlf_split_across_chunks(self):
+        boundary = "BOUNDARY123"
+        payload = b"hello world binary\x00\x01\x02"
+        # Trailing LWSP on opening and closing boundaries splits CRLF across small chunks.
+        body = (
+            f"--{boundary}      \r\n"
+            'Content-Disposition: form-data; name="file"; filename="sample.bin"\r\n'
+            "Content-Type: application/octet-stream\r\n"
+            "\r\n"
+        ).encode() + payload + f"\r\n--{boundary}      \r\n".encode() + (
+            'Content-Disposition: form-data; name="field"\r\n\r\nvalue123'
+            f"\r\n--{boundary}--\r\n"
+        ).encode()
+
+        for chunk_size in (1, 2, 3, 5, 7, 13):
+            reader = agent._BoundedReader(io.BytesIO(body), len(body))
+            form, files = agent._parse_multipart_stream(
+                reader,
+                boundary.encode(),
+                chunk_size=chunk_size,
+                spool_max_bytes=1024,
+            )
+            try:
+                assert form == {"field": "value123"}
+                assert files["file"].read() == payload
+            finally:
+                for sink in files.values():
+                    sink.close()
+
+        # Excess trailing LWSP after a boundary is rejected instead of growing buf unboundedly.
+        huge_lwsp = f"--{boundary}" + (" " * (agent._MAX_BOUNDARY_LWSP + 1)) + "\r\n"
+        reader_bad = agent._BoundedReader(io.BytesIO(huge_lwsp.encode()), len(huge_lwsp))
+        with pytest.raises(agent._FormParseError, match="whitespace"):
+            agent._parse_multipart_stream(reader_bad, boundary.encode(), chunk_size=64, spool_max_bytes=1024)
+
+    def test_spilled_temp_file_move_to_overwrite_and_exdev(self, tmp_path, monkeypatch):
+        import errno
+        import stat
+
+        # 1. Overwrite existing file cleanly without nesting; match POSIX umask mode.
+        dest = tmp_path / "target.bin"
+        dest.write_bytes(b"old")
+        spilled = agent._SpilledTempFile()
+        spilled.write(b"new-content")
+        spilled.move_to(str(dest))
+        spilled.close()
+        assert dest.read_bytes() == b"new-content"
+        if os.name != "nt":
+            assert stat.S_IMODE(dest.stat().st_mode) == agent._DEFAULT_FILE_MODE
+
+        # 2. EXDEV fallback copies atomically and removes source temp file.
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def fake_replace(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real_replace(src, dst)
+
+        dest2 = tmp_path / "cross_dev.bin"
+        spilled2 = agent._SpilledTempFile()
+        src_name = spilled2.name
+        spilled2.write(b"exdev-payload")
+        monkeypatch.setattr(os, "replace", fake_replace)
+        spilled2.move_to(str(dest2))
+        spilled2.close()
+        assert dest2.read_bytes() == b"exdev-payload"
+        assert not os.path.exists(src_name)
+
+    def test_terminal_put_not_clobbered_by_concurrent_get(self, monkeypatch):
+        import threading
+
+        in_poll = threading.Event()
+        putter_started = threading.Event()
+        put_done = threading.Event()
+        errors = []
+
+        class _RunningProc:
+            pid = 9999
+
+            def poll(self):
+                in_poll.set()
+                putter_started.wait(timeout=5)
+                # Without _STATE_LOCK the terminal PUT lands here; with it, the PUT waits for this GET.
+                put_done.wait(timeout=0.2)
+                return None
+
+        monkeypatch.setitem(agent.state, "status", agent.Status.RUNNING)
+        monkeypatch.setitem(agent.state, "description", "")
+        monkeypatch.setitem(agent.state, "async_subprocess", _RunningProc())
+
+        def _get():
+            try:
+                agent.get_status()
+            except BaseException as exc:
+                errors.append(exc)
+
+        def _put():
+            try:
+                agent.request.form = {"status": "complete", "description": "done"}
+                putter_started.set()
+                resp = agent.put_status()
+                assert resp.status_code == 200
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                put_done.set()
+
+        getter = threading.Thread(target=_get)
+        getter.start()
+        assert in_poll.wait(timeout=5)
+
+        putter = threading.Thread(target=_put)
+        putter.start()
+        getter.join(timeout=5)
+        putter.join(timeout=5)
+
+        assert not getter.is_alive()
+        assert not putter.is_alive()
+        assert errors == []
+
+        payload = json.loads(agent.get_status().json())
+        assert payload["status"] == "complete"
+        assert payload["description"] == "done"
+
+    def test_thread_safe_stringio_concurrent_operations(self):
+        import threading
+
+        buf = agent.ThreadSafeStringIO()
+        assert isinstance(buf, io.StringIO)
+        errors = []
+        n_threads = 8
+        n_writes = 200
+
+        def _writer(tid: int):
+            try:
+                for i in range(n_writes):
+                    buf.write(f"t{tid}:{i}\n")
+                    if i % 25 == 0:
+                        buf.writelines([f"w{tid}:{i}\n"])
+                        buf.flush()
+                        _ = buf.getvalue()
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_writer, args=(tid,)) for tid in range(n_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+            assert not t.is_alive()
+
+        assert errors == []
+        lines = buf.getvalue().splitlines()
+        assert len(lines) == n_threads * (n_writes + n_writes // 25)
+
+    def test_log_message_swallows_stderr_and_format_errors(self, monkeypatch):
+        handler = agent.MiniHTTPRequestHandler.__new__(agent.MiniHTTPRequestHandler)
+        handler.client_address = ("127.0.0.1", 12345)
+
+        # Missing sys.stderr (e.g. pythonw.exe) must not raise.
+        monkeypatch.setattr(sys, "stderr", None)
+        handler.log_message("GET %s", "/status")
+
+        # Broken stderr stream and unescaped '%' in format string must not raise.
+        class _BrokenStream:
+            def write(self, _data):
+                raise OSError("broken pipe")
+
+        monkeypatch.setattr(sys, "stderr", _BrokenStream())
+        handler.log_message("GET %s", "/status")
+
+        capture = io.StringIO()
+        monkeypatch.setattr(sys, "stderr", capture)
+        handler.log_message("Client disconnected while reading /tmp/100%20file")
+        handler.log_message("Client disconnected while reading %s", "/tmp/100%20file")
+        assert "/tmp/100%20file" in capture.getvalue()
+
+
